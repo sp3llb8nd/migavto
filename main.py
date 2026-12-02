@@ -1876,12 +1876,36 @@ def main():
             release_lock()
 
 
+def load_nbrb(state):
+    """Официальные курсы НБРБ (USD, EUR) для растаможки: раз в день с api.nbrb.by; не получилось — последние сохранённые,
+    затем значения из config.json."""
+    C = CFG.get("customs") or {}
+    saved = state.get("nbrb") or {}
+    today = date.today().isoformat()
+    if saved.get("checked") != today:
+        try:
+            got = {}
+            for code in ("USD", "EUR"):
+                r = requests.get(f"https://api.nbrb.by/exrates/rates/{code}?parammode=2", timeout=20)
+                j = r.json()
+                got[code] = float(j["Cur_OfficialRate"]) / float(j.get("Cur_Scale") or 1)
+                got["date"] = str(j.get("Date", ""))[:10]
+            saved = {"usd": got["USD"], "eur": got["EUR"], "date": got["date"], "checked": today}
+            state["nbrb"] = saved
+        except Exception as ex:
+            log("КУРС", f"⚠️ Курсы НБРБ не загрузились ({str(ex)[:120]}): беру " + ("последние сохранённые" if saved else "из config.json"))
+    if saved.get("usd") and saved.get("eur"):
+        C["byn_per_usd"], C["byn_per_eur"], C["rates_date"] = saved["usd"], saved["eur"], saved.get("date") or C.get("rates_date")
+        log("КУРС", f"Курсы НБРБ на {saved.get('date')}: 1 $ = {saved['usd']:.4f} BYN, 1 € = {saved['eur']:.4f} BYN")
+    rd = C.get("rates_date")
+    if rd and (date.today() - date.fromisoformat(rd[:10])).days > 14:
+        log("КУРС", f"⚠️ Курсы НБРБ от {rd} устарели: обновите customs.byn_per_usd и customs.byn_per_eur в config.json")
+
+
 def run_mode(mode):
     now = now_local()
-    rd = CFG.get("customs", {}).get("rates_date")
-    if rd and (date.today() - date.fromisoformat(rd)).days > 14:
-        log("КУРС", f"⚠️ Курсы НБРБ в config.json от {rd} устарели: обновите customs.byn_per_usd и customs.byn_per_eur")
     state = load_state()
+    load_nbrb(state)
     if mode == "status":
         return report(state, now)
     recover(state, now)
