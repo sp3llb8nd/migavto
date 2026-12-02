@@ -2,9 +2,9 @@ name: cars-digest
 
 on:
   schedule:
-    # Время в UTC; Минск = UTC+3.
-    - cron: "35 4,10 * * *"      # 07:35 и 13:35 по Минску: сбор объявлений с площадок, у которых подошёл срок
-    - cron: "*/15 5-19 * * *"    # каждые 15 минут с 08:00 до 22:45 по Минску: публикация по очереди
+    # Запасной запуск по расписанию GitHub (время в UTC; Минск = UTC+3). GitHub часто опаздывает на часы,
+    # поэтому основной запуск — внешний сервис cron-job.org (режим auto). Минуты не круглые: в начале часа GitHub перегружен.
+    - cron: "7,37 5-19 * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -13,7 +13,9 @@ on:
         default: status
         options:
           - status      # показать очередь и ошибки
-          - publish     # опубликовать, если подошло время
+          - auto        # собрать площадки, у которых подошёл срок, и опубликовать по расписанию
+          - publish     # только опубликовать, если подошло время
+          - fetch       # только собрать площадки, у которых подошёл срок
           - fetch-all   # собрать со всех площадок и поставить в очередь
           - dry         # собрать и показать отбор, ничего не сохранять
           - demo        # 3 тестовых поста
@@ -40,8 +42,7 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Run bot
         run: >-
-          python main.py --${{ github.event_name == 'workflow_dispatch' && inputs.mode
-          || (github.event.schedule == '35 4,10 * * *' && 'fetch' || 'publish') }}
+          python main.py --${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'auto' }}
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
