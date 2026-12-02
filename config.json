@@ -618,25 +618,18 @@
       "name": "Copart",
       "enabled": true,
       "type": "apify_list",
-      "actor": "ahmed_jasarevic~copart-scraper",
+      "actor": "piotrv1001~copart-listings-scraper",
       "entries_file": "copart.txt",
       "entries_format": "links",
-      "runs_per_day": 4,
-      "time_budget_sec": 1500,
+      "runs_per_day": 2,
+      "time_budget_sec": 900,
       "input": {
-        "startUrls": [
-          {
-            "url": "{url}"
-          }
-        ],
-        "maxItems": 20,
-        "maxRequestRetries": 5,
-        "proxyConfiguration": {
-          "useApifyProxy": true,
-          "apifyProxyGroups": [
-            "RESIDENTIAL"
-          ]
-        }
+        "country": "US",
+        "make": "{make}",
+        "model": "{model}",
+        "yearFrom": "{yearFrom}",
+        "yearTo": "{yearTo}",
+        "maxItems": 6
       },
       "items_path": "",
       "price_mult": 1,
@@ -648,37 +641,31 @@
         "customs": true
       },
       "fields": {
-        "id": "lotNumber",
+        "id": "lotNumber|lot_number|id",
         "title": [
           "year",
           "make",
           "model",
-          "trim"
+          "trim|series|modelDetail"
         ],
         "make": "make",
         "model": "model",
-        "price": "currentBid",
+        "price": "currentBid|current_bid",
         "year": "year",
         "km": "odometer",
-        "url": "url",
-        "photos": "thumbnail",
+        "url": "url|lotUrl|lot_url",
+        "photos": "images.0.highResUrl|images.0.fullUrl|thumbnailUrl|thumbnail",
         "photo_count": "",
-        "engine_cc": "engine",
-        "fuel": "fuel",
+        "engine_cc": "engine|engineType|engine_type",
+        "fuel": "fuelType|fuel|fuel_type",
         "engine": "",
         "transmission": "transmission",
-        "drive": "drive",
+        "drive": "drive|drivetrain|driveTrain|drive_type",
         "color": "color",
-        "notes": [
-          {
-            "icon": "💥",
-            "text": "Повреждение: {}",
-            "path": "primaryDamage"
-          }
-        ],
-        "price_alt": "buyItNowPrice",
+        "notes": [],
+        "price_alt": "buyItNowPrice|buyItNow|buy_it_now_price",
         "price_alt_mult": 1,
-        "auction_date": "auctionDate"
+        "auction_date": "saleDate|auctionDate|sale_date"
       },
       "country": "US",
       "price_currency": "USD",
@@ -693,16 +680,14 @@
       },
       "source_label": "аукцион Copart",
       "show_source": false,
-      "run_timeout_sec": 600,
+      "run_timeout_sec": 300,
       "price_label_alt": "Купить сейчас:",
       "price_note_alt": "цена выкупа без торгов",
       "show_costs": true,
       "costs_header": "Из чего складывается:",
-      "rewrite_copart_links": true,
+      "rewrite_copart_links": false,
       "vin_field": [
-        "vin",
-        "VIN",
-        "vinNumber"
+        "vin"
       ],
       "show_turnkey_estimate": true,
       "turnkey_label": "Под ключ до Минска:",
@@ -714,7 +699,15 @@
       "filters": {
         "year_min": 0,
         "require_market": false
-      }
+      },
+      "group_by_model": true,
+      "photo_replace": [
+        [
+          "_thb.",
+          "_ful."
+        ]
+      ],
+      "note_actor": "piotrv1001/copart-listings-scraper: поиск по марке, модели и годам; $0.008 за лот, платформа Apify не оплачивается. 2 модели в день × 6 лотов ≈ 0,10 $ в день."
     },
     {
       "name": "mashina.kg",

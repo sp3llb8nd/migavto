@@ -100,8 +100,14 @@ def todo(v):
 
 
 def pick(obj, path):
-    """Достаёт значение по пути вида 'a.b.0.c'."""
+    """Достаёт значение по пути вида 'a.b.0.c'; «a|b» — первое непустое из нескольких полей."""
     if not path:
+        return None
+    if "|" in str(path):
+        for p in str(path).split("|"):
+            v = pick(obj, p)
+            if v not in (None, "", []):
+                return v
         return None
     for part in str(path).split("."):
         if isinstance(obj, dict):
@@ -531,7 +537,7 @@ def vin_fill(raws, src, t):
     for r in raws:
         if isinstance(r, dict) and not engine_cc(pick(r, src["fields"].get("engine_cc"))):
             vin = str(next((pick(r, k) for k in ([vf] if isinstance(vf, str) else vf) if pick(r, k)), "") or "").strip().upper()
-            if len(vin) == 17 and "*" not in vin:
+            if len(vin) == 17 and "*" not in vin[:11]:  # объём определяется по первым 11 знакам
                 need.setdefault(vin, []).append(r)
     if not need:
         return
@@ -629,6 +635,13 @@ def normalize(raw, src):
     if isinstance(ph, str):
         ph = [ph]
     photos = [p for p in (ph or []) if isinstance(p, str) and p.startswith("http")]
+    backup = []
+    if src.get("photo_replace") and photos:
+        backup = photos[:]
+        for a, b in src["photo_replace"]:
+            photos = [p.replace(a, b) for p in photos]
+        if photos == backup:
+            backup = []
     if src.get("photo_seq") and len(photos) == 1:  # Encar: …_001.jpg → …_002.jpg … до photo_count
         m = re.search(r"_001\.(jpe?g)$", photos[0], re.I)
         n = int(num(get("photo_count")) or 1)
@@ -651,7 +664,7 @@ def normalize(raw, src):
         "rate_source": (RATES.get("KRW") or {}).get("source") if rate else None,
         "costs": {"delivery": tk["add_usd"], "customs": round(extra)} if tk.get("customs") else None,
         "auction_date": auction, "country": src.get("country", ""),
-        "km": None if km is None else km * src.get("km_mult", 1), "url": txt("url"), "photos": photos,
+        "km": None if km is None else km * src.get("km_mult", 1), "url": txt("url"), "photos": photos, "photos_backup": backup,
         "engine": engine_text(cc, fuel, est) if est else (tr(txt("engine")) or engine_text(cc, fuel)), "engine_cc": cc,
         "engine_est": est, "fuel": fuel,
         "transmission": vmap(tr(txt("transmission"))), "drive": vmap(tr(txt("drive"))), "color": vmap(tr(txt("color"))),
@@ -715,8 +728,23 @@ def read_entries(src):
             key, sep, url = ln.strip().partition(" — ")
             if sep and url.startswith("http"):
                 by_url.setdefault(url.strip(), []).append(key.strip())
-        for url, keys in by_url.items():
-            entries.append({"label": keys[0], "brand": keys[0].split()[0], "keys": keys, "subs": {"url": copart_url(url, src)}})
+        if src.get("group_by_model"):  # Copart: актор ищет по марке, модели и годам, а не по ссылке
+            models = {}
+            for url, keys in by_url.items():
+                m = re.search(r"/vehicle-search-year/([^/?#]+)/([^/?#]+)/(\d{4})", url)
+                if not m:
+                    continue
+                make, model, year = (requests.utils.unquote(x).replace("-", " ") for x in m.groups())
+                g = models.setdefault((make.upper(), model.upper()), {"years": set(), "keys": []})
+                g["years"].add(int(year))
+                g["keys"] += keys
+            for (make, model), g in models.items():
+                y0, y1 = min(g["years"]), max(g["years"])
+                entries.append({"label": f"{make.title()} {model.title()} {y0}–{y1}", "brand": make.lower(), "keys": g["keys"],
+                                "subs": {"make": make, "model": model, "yearFrom": y0, "yearTo": y1}})
+        else:
+            for url, keys in by_url.items():
+                entries.append({"label": keys[0], "brand": keys[0].split()[0], "keys": keys, "subs": {"url": copart_url(url, src)}})
     else:
         names = src.get("names", {})  # название из файла → как его понимает поиск Encar («5 Series G30» → «5 Series»)
         groups = {}
@@ -1290,7 +1318,15 @@ def send(c):
                 return r
         elif _stop(r):
             return r
-        else:
+        elif c.get("photos_backup"):  # полноразмерное фото не открылось — пробуем миниатюру
+            r = send_photos(c["photos_backup"][:CFG.get("max_photos", 10)], caption, c.get("upload_photos", False))
+            if r["ok"]:
+                ids = r["ids"]
+                if caption:
+                    return r
+            elif _stop(r):
+                return r
+        if not ids:
             log("TELEGRAM", f"Фото не отправились ({r['error']}), публикую текстом")
     r = tg("sendMessage", text=text, parse_mode="HTML", disable_web_page_preview="true")
     r["ids"] = ids + r["ids"]
@@ -1820,9 +1856,9 @@ def run_demo():
 
 def main():
     mode = next((a[2:] for a in sys.argv[1:] if a.startswith("--")), "publish")
-    if mode not in ("publish", "fetch", "fetch-all", "status", "dry", "demo"):
+    if mode not in ("publish", "auto", "fetch", "fetch-all", "status", "dry", "demo"):
         sys.exit(f"Неизвестный режим --{mode}")
-    if mode in ("publish", "demo") and not (TOKEN and CHAT):
+    if mode in ("publish", "demo", "auto") and not (TOKEN and CHAT):
         sys.exit("Не заданы TG_TOKEN и TG_CHAT")
     if mode == "demo":
         try:
@@ -1849,14 +1885,19 @@ def run_mode(mode):
     if mode == "status":
         return report(state, now)
     recover(state, now)
-    if mode in ("fetch", "fetch-all", "dry"):
-        collect(state, now, force=mode != "fetch")
+    fetched = False
+    if mode in ("fetch", "fetch-all", "dry", "auto"):
+        # auto: один запуск делает всё — собирает площадки, у которых подошёл срок, и публикует по расписанию
+        before = json.dumps(state.get("fetch", {}), sort_keys=True)
+        collect(state, now if mode != "auto" else now_local(), force=mode in ("fetch-all", "dry"))
+        fetched = json.dumps(state.get("fetch", {}), sort_keys=True) != before
+        now = now_local()
         if UNKNOWN_KO:
             log("ENCAR", "Не переведены корейские слова (добавьте в config.json → translate): "
                 + ", ".join(f"{w} ×{n}" for w, n in UNKNOWN_KO.most_common(15)))
     expire(state, now)
     reflow(state, now)
-    if mode in ("fetch", "fetch-all"):
+    if mode in ("fetch", "fetch-all") or (mode == "auto" and fetched):
         replan_future(state, now)
     plan(state, now)
     if mode == "dry":
@@ -1868,7 +1909,7 @@ def run_mode(mode):
                 + (f" · {fmt(c['price_src'])} {c.get('currency_src')} → {c.get('price_usd')} $ по курсу {c['rate']:g}" if c.get("rate") else "")
                 + f" · под ключ {c.get('price')} $ · av.by {c.get('market')} $ · выгода {c.get('disc')}% · фото {len(c.get('photos', []))}")
         return
-    if mode == "publish":
+    if mode in ("publish", "auto"):
         res = publish_due(state, now, saver=lambda: save_state(state))
         save_state(state)
         next_publication(state, now)
