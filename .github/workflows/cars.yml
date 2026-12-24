@@ -18,7 +18,12 @@ on:
           - fetch       # только собрать площадки, у которых подошёл срок
           - fetch-all   # собрать со всех площадок и поставить в очередь
           - dry         # собрать и показать отбор, ничего не сохранять
+          - find        # найти машину по коду из поста: впишите код в поле ниже
           - demo        # 3 тестовых поста
+      code:
+        description: "Код авто для режима find, например KR-47376"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -47,6 +52,8 @@ jobs:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          TG_ADMIN: ${{ secrets.TG_ADMIN }}      # необязательно: служебный чат менеджеров
+          FIND_CODE: ${{ inputs.code }}
       - name: Save state
         if: always()
         run: |
