@@ -617,8 +617,9 @@
         "sortBy": "ModifiedDate",
         "scrapeDetails": false,
         "maxItems": 5,
-        "priceMin": 500,
-        "mileageMax": 150000
+        "priceMin": "{priceMin}",
+        "mileageMax": 150000,
+        "priceMax": "{priceMax}"
       },
       "input_links": {
         "searchUrls": [
@@ -690,9 +691,12 @@
       "show_source": false,
       "run_timeout_sec": 600,
       "cost_per_item": 0.005,
-      "min_items": 3,
+      "min_items": 2,
       "empty_rest_days": 21,
-      "note_actor": "prodiger/encar-listings-scraper: 0,005 $ за объявление; 4 запроса × 5 объявлений ≈ 0,10 $ в день. Модель можно писать по-английски или по-корейски"
+      "note_actor": "prodiger/encar-listings-scraper: 0,005 $ за объявление; 4 запроса × 5 объявлений ≈ 0,10 $ в день. Модель можно писать по-английски или по-корейски",
+      "split_years": true,
+      "price_floor": 500,
+      "replace_rounds": 2
     },
     {
       "name": "Copart",
@@ -945,7 +949,23 @@
     "TOP/ROOF": "крыша",
     "STRIPPED": "разукомплектован",
     "BIOHAZARD/CHEMICAL": "биологическое/химическое загрязнение",
-    "UNKNOWN": "не указано"
+    "UNKNOWN": "не указано",
+    "ELECTRIC AND GAS HYBRID": "гибрид",
+    "PLUG-IN HYBRID": "гибрид",
+    "GAS HYBRID": "гибрид",
+    "TAN": "бежевый",
+    "CREAM": "кремовый",
+    "BURGUNDY": "бордовый",
+    "TEAL": "бирюзовый",
+    "TURQUOISE": "бирюзовый",
+    "PINK": "розовый",
+    "OFF WHITE": "белый",
+    "TWO TONE": "двухцветный",
+    "ALL-WHEEL DRIVE": "полный",
+    "4WD": "полный",
+    "AWD": "полный",
+    "FWD": "передний",
+    "RWD": "задний"
   },
   "schedule": {
     "tz": "Europe/Minsk",

@@ -527,6 +527,23 @@ def vmap(v):
     return CFG.get("value_map", {}).get(t.upper(), t)
 
 
+LATIN_OK = {"CVT", "AMT", "DCT", "LPG", "DHT"}
+
+
+def spec(v):
+    """Характеристика для поста по-русски. Незнакомое английское значение не показывается, а попадает в журнал."""
+    t = vmap(v)
+    if re.search(r"[А-Яа-яЁё]", t) or t.upper() in LATIN_OK or not re.search(r"[A-Za-z]", t):
+        return t
+    up = t.upper()
+    if "HYBRID" in up or ("ELECTRIC" in up and "GAS" in up):
+        return "гибрид"
+    if up not in _WARNED:
+        _WARNED.add(up)
+        log("БАЗА", f"Не переведено значение «{t}» (добавьте в config.json → value_map): в посте не показывается")
+    return ""
+
+
 def nice_case(s):
     return " ".join(w.capitalize() if w.isalpha() and w.isupper() and len(w) > 3 else w for w in s.split())
 
@@ -778,7 +795,7 @@ def normalize(raw, src):
     usd, rate = to_usd(price_src * src.get("price_mult", 1), cur, src)  # перевод в доллары: один раз
     ccf = f.get("engine_cc")
     cc = next((x for x in (engine_cc(pick(raw, p)) for p in ccf) if x), None) if isinstance(ccf, list) else engine_cc(get("engine_cc"))
-    fuel = vmap(tr(txt("fuel")))
+    fuel = spec(tr(txt("fuel")))
     cc = cc or engine_cc(raw.get("_vin_cc")) if isinstance(raw, dict) else cc
     est = False
     if not cc and (fuel or "").strip().lower() not in EV_WORDS:
@@ -831,7 +848,7 @@ def normalize(raw, src):
         "km": None if km is None else km * src.get("km_mult", 1), "url": txt("url"), "photos": photos, "photos_backup": backup,
         "engine": engine_text(cc, fuel, est) if est else (tr(txt("engine")) or engine_text(cc, fuel)), "engine_cc": cc,
         "engine_est": est, "fuel": fuel,
-        "transmission": vmap(tr(txt("transmission"))), "drive": vmap(tr(txt("drive"))), "color": vmap(tr(txt("color"))),
+        "transmission": spec(tr(txt("transmission"))), "drive": spec(tr(txt("drive"))), "color": spec(tr(txt("color"))),
         "notes": notes,
     }
 
@@ -872,6 +889,31 @@ def reason_cat(msg):
 
 # ---------- список запросов (Copart, Encar) через Apify, по кругу ----------
 ENCAR_REC = re.compile(r"(?<![\w|-])([A-Za-z][A-Za-z\-]*) \| ([^|]+?) \| (\d{4}) \| (\d{4}) \| (\w+) \| ModifiedDate")
+
+
+def nice_model(m):
+    return " ".join(w.upper() if re.search(r"\d", w) or w in ("gle", "glc", "rx", "nx") else w.capitalize() for w in m.split())
+
+
+def price_bounds(src, keys, year, text):
+    """Границы цены на площадке (в USD), при которых машина проходит отбор: не дороже, чем даёт нужную выгоду к av.by,
+    и не дешевле порога «цена-приманка». Платим Apify только за машины, которые могут попасть в канал."""
+    f, tk = src_filters(src["name"]), src["turnkey"]
+    ps = [v for k, v in MARKET.get("prices", {}).items() if k.lower() in keys and isinstance(v, (int, float)) and v > 0]
+    if not ps:
+        return None
+    ccs = {default_cc(src, text, fu) for fu in ("бензин", "дизель")} - {None}
+
+    def limit(total):
+        x = total - tk["add_usd"]
+        for _ in range(8):  # до 3 лет пошлина зависит от цены: подбираем постепенно
+            kinds = [(cc, "") for cc in ccs] or [(None, "электро")]
+            duty = min(customs_usd(year, cc, fu, max(x, 0), f"{year}-12") for cc, fu in kinds) if tk.get("customs") else 0
+            x = (total - tk["add_usd"] - duty) / tk["mult"]
+        return x
+    hi = limit(min(max(ps) * (1 - f.get("min_discount_pct", MARKET.get("min_discount_pct", 10)) / 100), f.get("price_usd_max", 10 ** 9)))
+    lo = limit(min(ps) * (1 - (f.get("max_discount_pct") or 100) / 100))
+    return (max(lo, 0), hi) if hi > 0 else None
 
 
 def read_entries(src):
@@ -921,6 +963,18 @@ def read_entries(src):
             g["keys"].update(f"{brand} {model}|{y}".lower() for y in range(int(yf), int(yt) + 1))
         for (mb, mm), g in groups.items():
             ys = sorted(g["years"])
+            if src.get("split_years"):
+                rate = (RATES.get("KRW") or {}).get("working") or 1450
+                for y in ys:
+                    keys = sorted(k for k in g["keys"] if k.endswith(f"|{y}"))
+                    b = price_bounds(src, keys, y, f"{g['brand']} {keys[0].partition('|')[0]}")
+                    lo, hi = (max(int(src.get("price_floor", 500)), int(b[0] * rate / 10000)), int(b[1] * rate / 10000)) if b else (0, 0)
+                    if hi > lo * 1.2:  # иначе выгодных машин этой модели и года в Корее не бывает
+                        entries.append({"label": f"{g['brand']} {nice_model(canon(keys[0].partition('|')[0]).partition(' ')[2])} {y}",
+                                        "brand": g["brand"], "keys": keys,
+                                        "subs": {"manufacturer": mb, "model": mm, "yearFrom": y, "yearTo": y, "carType": g["ctype"],
+                                                 "priceMin": lo, "priceMax": hi}})
+                continue
             spans = [(ys[0], ys[-1])] if src.get("group_years", True) else [(y, y) for y in ys]
             for y0, y1 in spans:
                 keys = sorted(k for k in g["keys"] if y0 <= int(k.rpartition("|")[2]) <= y1)
@@ -958,13 +1012,19 @@ def pick_batch(entries, runs, hist=None, rest_days=21):
     Запросы, которые в прошлый раз ничего не нашли, отдыхают rest_days дней и не занимают место рабочих."""
     hist = hist if hist is not None else {}
     groups, mixed = defaultdict(list), []
+    def spin(lists):  # по одному из каждого списка по кругу
+        out, lists = [], [list(x) for x in lists]
+        while any(lists):
+            out += [x.pop(0) for x in lists if x]
+        return out
     for e in entries:
         groups[e.get("brand", "").lower()].append(e)
-    lists = list(groups.values())
-    while any(lists):
-        for g in lists:
-            if g:
-                mixed.append(g.pop(0))
+    for b, es in groups.items():  # внутри марки чередуются модели, а не годы одной модели
+        by = defaultdict(list)
+        for e in es:
+            by[e["subs"].get("model") or e["label"]].append(e)
+        groups[b] = spin(by.values())
+    mixed = spin(groups.values())
     cut = (date.today() - timedelta(days=rest_days)).isoformat()
     live = [e for e in mixed if not (hist.get(e["label"], {}).get("empty") and hist[e["label"]].get("last", "") > cut)] or mixed
     live.sort(key=lambda e: hist.get(e["label"], {}).get("last", ""))  # сортировка устойчивая: порядок марок сохраняется
@@ -989,62 +1049,77 @@ def fetch_apify_list(src):
         raise ValueError("бесплатный лимит Apify на этот месяц закончился — сбор возобновится, когда лимит обновится")
     hist = QUERIES.setdefault(name, {})
     batch = pick_batch(entries, n_runs, hist, src.get("empty_rest_days", 21))
-    log(t, f"Запросов сегодня: {len(batch)} из {len(entries)} — " + "; ".join(e["label"] for e in batch))
     budget = src.get("time_budget_sec", 1500)
-    deadline, runs, failed = time.time() + budget, [], 0
-    for e in batch:  # все запуски стартуют сразу и работают параллельно
-        run_src = dict(src, input=src["input_links"]) if "url" in e["subs"] and src.get("input_links") else src
-        try:
-            inp = subst(run_src.get("input", {}), e["subs"])
-            if "maxItems" in inp:
-                inp["maxItems"] = min(inp["maxItems"], n_items)
-            runs.append((e, apify_start(src["actor"], inp, src.get("run_timeout_sec", 600))))
-        except Exception as ex:
-            failed += 1
-            log(t, f"⚠️ {e['label']}: запуск не удался — {str(ex)[:200]}")
-            if any(w in str(ex) for w in ("402", "not-enough-usage", "usage-limit", "monthly-usage")):
-                log(t, "⚠️ Похоже, исчерпан лимит Apify: остальные запросы не запускаю")
-                failed = len(batch) - len(runs)
-                break
+    deadline, failed, asked = time.time() + budget, 0, 0
     cars, errs, found = {}, Counter(), {}
-    for e, run in runs:
-        run = apify_wait(run, deadline)
-        status = run.get("status")
-        if status in ("READY", "RUNNING"):
-            apify_abort(run)
-            log(t, f"⚠️ {e['label']}: не уложился в {budget} с — остановлен, беру то, что успел собрать")
-        try:
-            raw = apify_items(run)
-        except Exception as ex:
-            failed += 1
-            log(t, f"⚠️ {e['label']}: не удалось забрать результаты — {str(ex)[:200]}")
-            continue
-        if status not in ("SUCCEEDED", "READY", "RUNNING"):
-            log(t, f"⚠️ {e['label']}: запуск завершился со статусом {status}: {str(run.get('statusMessage') or '')[:200]}")
-            if not raw:
-                failed += 1
-                found[e["label"]] = 0
-                continue
-        found[e["label"]] = len(raw)
-        STATS[name]["получено"] += len(raw)
-        vin_fill(raw, src, t)
-        got = 0
-        for r in raw:
+    for step in range(int(src.get("replace_rounds", 2)) + 1):
+        log(t, ("Запросов сегодня: " if not step else "Вместо пустых запросов: ") + f"{len(batch)} из {len(entries)} — "
+            + "; ".join(e["label"] for e in batch))
+        runs, asked, stop = [], asked + len(batch), False
+        for e in batch:  # все запуски стартуют сразу и работают параллельно
+            run_src = dict(src, input=src["input_links"]) if "url" in e["subs"] and src.get("input_links") else src
             try:
-                c = normalize(r, src)
-            except (KeyError, TypeError, ValueError) as ex:
-                errs[reason_cat(ex)] += 1
-                if isinstance(ex, KeyError) and errs[reason_cat(ex)] == 1:
-                    log(t, f"⚠️ {str(ex)[:300]}")
+                inp = subst(run_src.get("input", {}), e["subs"])
+                if "maxItems" in inp:
+                    inp["maxItems"] = min(inp["maxItems"], n_items)
+                runs.append((e, apify_start(src["actor"], inp, src.get("run_timeout_sec", 600))))
+            except Exception as ex:
+                failed += 1
+                log(t, f"⚠️ {e['label']}: запуск не удался — {str(ex)[:200]}")
+                if any(w in str(ex) for w in ("402", "not-enough-usage", "usage-limit", "monthly-usage")):
+                    log(t, "⚠️ Похоже, исчерпан лимит Apify: остальные запросы не запускаю")
+                    failed = max(failed, asked - len(runs))
+                    stop = True
+                    break
+        for e, run in runs:
+            run = apify_wait(run, deadline)
+            status = run.get("status")
+            if status in ("READY", "RUNNING"):
+                apify_abort(run)
+                log(t, f"⚠️ {e['label']}: не уложился в {budget} с — остановлен, беру то, что успел собрать")
+            try:
+                raw = apify_items(run)
+            except Exception as ex:
+                failed += 1
+                log(t, f"⚠️ {e['label']}: не удалось забрать результаты — {str(ex)[:200]}")
                 continue
-            c["market_keys"] = [k for k in e["keys"] if k.rpartition("|")[2] == str(c["year"])]
-            if src.get("require_query_match"):  # поиск по словам отдаёт и соседние модели и годы: берём только ваши
-                norm = lambda x: re.sub(r"[^a-z0-9]", "", str(x).lower())
-                qmodels = {norm(" ".join(k.rpartition("|")[0].split()[1:])) for k in e["keys"]}
-                c["query_match"] = bool(c["market_keys"]) and norm(c.get("model")) in qmodels
-            cars.setdefault(c["id"], c)
-            got += 1
-        log(t, f"{e['label']}: получено {len(raw)}, разобрано {got}")
+            if status not in ("SUCCEEDED", "READY", "RUNNING"):
+                log(t, f"⚠️ {e['label']}: запуск завершился со статусом {status}: {str(run.get('statusMessage') or '')[:200]}")
+                if not raw:
+                    failed += 1
+                    found[e["label"]] = 0
+                    if re.search(r"model|unknown|valid", str(run.get("statusMessage") or ""), re.I):
+                        for x in entries:  # площадка не знает такую модель: отдыхают запросы по всем её годам
+                            if x["subs"].get("model") == e["subs"].get("model"):
+                                hist[x["label"]] = {"last": date.today().isoformat(), "empty": 1}
+                    continue
+            found[e["label"]] = len(raw)
+            STATS[name]["получено"] += len(raw)
+            vin_fill(raw, src, t)
+            got = 0
+            for r in raw:
+                try:
+                    c = normalize(r, src)
+                except (KeyError, TypeError, ValueError) as ex:
+                    errs[reason_cat(ex)] += 1
+                    if isinstance(ex, KeyError) and errs[reason_cat(ex)] == 1:
+                        log(t, f"⚠️ {str(ex)[:300]}")
+                    continue
+                c["market_keys"] = [k for k in e["keys"] if k.rpartition("|")[2] == str(c["year"])]
+                if src.get("require_query_match"):  # поиск по словам отдаёт и соседние модели и годы: берём только ваши
+                    norm = lambda x: re.sub(r"[^a-z0-9]", "", str(x).lower())
+                    qmodels = {norm(" ".join(k.rpartition("|")[0].split()[1:])) for k in e["keys"]}
+                    c["query_match"] = bool(c["market_keys"]) and norm(c.get("model")) in qmodels
+                cars.setdefault(c["id"], c)
+                got += 1
+            log(t, f"{e['label']}: получено {len(raw)}, разобрано {got}")
+        empty = sum(1 for e in batch if found.get(e["label"]) == 0)
+        if stop or not empty or time.time() > deadline - 120:
+            break
+        rest = [e for e in entries if e["label"] not in found]
+        batch = pick_batch(rest, empty, hist, src.get("empty_rest_days", 21)) if rest else []
+        if not batch:
+            break
     for lab, n in found.items():
         h = hist.setdefault(lab, {})
         h["last"] = date.today().isoformat()
@@ -1055,7 +1130,7 @@ def fetch_apify_list(src):
             log(t, f"{lab}: ничего не найдено — запрос отдыхает {src.get('empty_rest_days', 21)} дн., вместо него пойдут другие")
     for cat, n in errs.items():
         STATS[name]["разбор: " + cat] += n
-    if not cars and failed and failed >= len(batch):
+    if not cars and failed and failed >= asked:
         raise ValueError("ни один запрос не отработал: проверьте APIFY_TOKEN, баланс Apify и вход актора")
     return list(cars.values())
 
@@ -1389,7 +1464,7 @@ def render(c):
         "price_block": "\n".join(html.escape(x) for x in price_lines if x),
         "price_turnkey": money(c["price"]) if mode != "auction" else "",
         "mileage": f"{fmt(c['km'])}{NBSP}км" if c.get("km") is not None else "",
-        "engine": esc(str(c.get("engine") or "").replace(" л", NBSP + "л")),
+        "engine": esc(", ".join(x for x in (spec(p) for p in str(c.get("engine") or "").split(", ")) if x).replace(" л", NBSP + "л")),
         "transmission": esc(c.get("transmission")), "drive": esc(c.get("drive")), "color": esc(c.get("color")),
         "notes_block": notes, "market_block": "\n".join(html.escape(x) for x in market),
         "market_line": html.escape(market[0]) if market else "", "order_link": esc(CFG.get("order_link")),
@@ -1634,8 +1709,6 @@ def canon(name):
 
 def model_id(c):
     """Модель без года и поколения, одинаковая для всех площадок: «hyundai sonata», «bmw x5» — для чередования моделей."""
-    for k in c.get("market_keys") or []:
-        return canon(k.rpartition("|")[0])
     desc, best = tokens(alias(f"{c.get('make', '')} {c.get('model', '')} {c.get('title', '')}")), ""
     for k in MARKET.get("prices", {}):
         name, it = canon(k.partition("|")[0]), iter(desc)
@@ -1643,6 +1716,8 @@ def model_id(c):
             best = name
     if best:
         return best
+    for k in c.get("market_keys") or []:  # в названии модели нет — берём из запроса, по которому нашлась машина
+        return canon(k.rpartition("|")[0])
     make, model = ident(c)
     return re.sub(r"\s*\(.*", "", f"{make} {model}").strip().lower()
 
@@ -2041,6 +2116,7 @@ def collect(state, now, force=False):
     paid = [s for s in srcs if s.get("type") in ("apify", "apify_list")]
     if any(fetch_due(s, state, now, force) for s in paid):
         apify_budget(paid)
+        state["apify"] = {k: round(v, 3) for k, v in BUDGET.items()}
     for src in srcs:
         name, t = src["name"], tag(src["name"])
         if not fetch_due(src, state, now, force):
