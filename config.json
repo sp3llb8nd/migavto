@@ -19,9 +19,9 @@
     "",
     "{costs_block}",
     "",
-    "",
     "{market_block}",
     "",
+    "Код авто: {code}",
     "Для заказа и полной информации 👇",
     "{order_link}"
   ],
@@ -60,19 +60,20 @@
   "filters": {
     "year_min": 2018,
     "price_usd_max": 60000,
-    "km_max": 150000
+    "km_max": 150000,
+    "exclude_rhd": true,
+    "max_discount_pct": 45
   },
   "customs": {
-    "rates_date": "2026-11-09",
-    "byn_per_usd": 2.9921,
-    "byn_per_eur": 3.3424,
+    "rates_date": "2026-12-24",
+    "byn_per_usd": 3.0155,
+    "byn_per_eur": 3.222,
     "duty_discount": 0.5,
     "customs_fee_byn": 120,
     "util_fee_young_byn": 624.92,
     "util_fee_old_byn": 1282.02,
     "young_under_years": 3,
     "mid_max_years": 5,
-    "ev_zero_until_year": 2027,
     "value_add_usd": 0,
     "young": [
       [
@@ -157,7 +158,11 @@
         null,
         5.7
       ]
-    ]
+    ],
+    "arrival_days": 60,
+    "ev_duty_pct": 15,
+    "ev_vat_old_pct": 20,
+    "note": "arrival_days — сколько дней машина едет до таможни: возраст считается на день растаможки. ev_duty_pct — пошлина на электромобили после исчерпания квоты. duty_discount 0.5 — льгота 50% по Указу №140 (положена не всем); без льготы — 0."
   },
   "market": {
     "mode": "manual",
@@ -501,7 +506,70 @@
     "모멘텀": "Momentum",
     "얼티메이트": "Ultimate",
     "플러스": "Plus",
-    "브라이트": "Bright"
+    "브라이트": "Bright",
+    "도요타": "Toyota",
+    "메르세데스-벤츠": "Mercedes-Benz",
+    "클래스": "Class",
+    "시리즈": " Series",
+    "트론": "tron",
+    "콰트로": "quattro",
+    "파사트": "Passat",
+    "제타": "Jetta",
+    "티구안": "Tiguan",
+    "골프": "Golf",
+    "아테온": "Arteon",
+    "캠리": "Camry",
+    "하이랜더": "Highlander",
+    "코롤라": "Corolla",
+    "랜드크루저": "Land Cruiser",
+    "랜드 크루저": "Land Cruiser",
+    "프라도": "Prado",
+    "시에나": "Sienna",
+    "라브4": "RAV4",
+    "올스페이스": "Allspace",
+    "그랜드": "Grand",
+    "하이리무진": "Hi-Limousine",
+    "리무진": "Limousine",
+    "쿠페": "Coupe",
+    "컨버터블": "Convertible",
+    "왜건": "Wagon",
+    "세단": "Sedan",
+    "아방가르드": "Avantgarde",
+    "다이나믹": "Dynamic",
+    "다이내믹": "Dynamic",
+    "이그제큐티브": "Executive",
+    "수프림": "Supreme",
+    "슈프림": "Supreme",
+    "터보": "Turbo",
+    "스포츠": "Sport",
+    "스포트": "Sport",
+    "스페셜": "Special",
+    "에디션": "Edition",
+    "컬렉션": "Collection",
+    "셀렉션": "Selection",
+    "베스트": "Best",
+    "초이스": "Choice",
+    "컴포트": "Comfort",
+    "스타일": "Style",
+    "파퓰러": "Popular",
+    "센슈어스": "Sensuous",
+    "디 엣지": "The Edge",
+    "엣지": "Edge",
+    "라인": " Line",
+    "패키지": "Package",
+    "블랙": "Black",
+    "로얄": "Royal",
+    "엘리트": "Elite",
+    "어드밴스드": "Advanced",
+    "베이직": "Basic",
+    "롱레인지": "Long Range",
+    "스탠다드": "Standard",
+    "퍼포먼스": "Performance",
+    "플러그인": "Plug-in",
+    "일반인 구입": "",
+    "렌터카": "",
+    "장애인": "",
+    "개조차": ""
   },
   "sources": [
     {
@@ -535,7 +603,10 @@
         "A6 C7": "A6",
         "A6 C8": "A6",
         "Land Cruiser 200": "Land Cruiser",
-        "Land Cruiser 300": "Land Cruiser"
+        "Land Cruiser 300": "Land Cruiser",
+        "Carnival": "카니발",
+        "E-Class": "E-클래스",
+        "C-Class": "C-클래스"
       },
       "input": {
         "carType": "all",
@@ -545,7 +616,9 @@
         "yearMax": "{yearTo}",
         "sortBy": "ModifiedDate",
         "scrapeDetails": false,
-        "maxItems": 5
+        "maxItems": 5,
+        "priceMin": 500,
+        "mileageMax": 150000
       },
       "input_links": {
         "searchUrls": [
@@ -553,7 +626,9 @@
         ],
         "sortBy": "ModifiedDate",
         "scrapeDetails": false,
-        "maxItems": 5
+        "maxItems": 5,
+        "priceMin": 500,
+        "mileageMax": 150000
       },
       "items_path": "",
       "price_currency": "KRW",
@@ -608,11 +683,16 @@
       "schedule": {
         "daily_limit": 4,
         "min_gap_min": 60,
-        "fetch_every_hours": 24
+        "fetch_every_hours": 24,
+        "queue_ttl_hours": 48
       },
       "source_label": "Encar",
       "show_source": false,
-      "run_timeout_sec": 600
+      "run_timeout_sec": 600,
+      "cost_per_item": 0.005,
+      "min_items": 3,
+      "empty_rest_days": 21,
+      "note_actor": "prodiger/encar-listings-scraper: 0,005 $ за объявление; 4 запроса × 5 объявлений ≈ 0,10 $ в день. Модель можно писать по-английски или по-корейски"
     },
     {
       "name": "Copart",
@@ -629,7 +709,7 @@
         "model": "{model}",
         "yearFrom": "{yearFrom}",
         "yearTo": "{yearTo}",
-        "maxItems": 6
+        "maxItems": 5
       },
       "items_path": "",
       "price_mult": 1,
@@ -643,7 +723,6 @@
       "fields": {
         "id": "lotNumber|lot_number|id",
         "title": [
-          "year",
           "make",
           "model",
           "trim|series|modelDetail"
@@ -665,40 +744,36 @@
         "notes": [],
         "price_alt": "buyItNowPrice|buyItNow|buy_it_now_price",
         "price_alt_mult": 1,
-        "auction_date": "saleDate|auctionDate|sale_date"
+        "auction_date": "saleDate|auctionDate|sale_date",
+        "est_value": "estimatedRetailValue|estRetailValue|retailValue"
       },
       "country": "US",
       "price_currency": "USD",
       "price_mode": "auction",
-      "price_label": "Текущая ставка:",
-      "price_note": "текущая ставка, не итог торгов",
       "market_line": false,
       "schedule": {
         "daily_limit": 4,
         "min_gap_min": 60,
         "fetch_every_hours": 24
       },
-      "source_label": "аукцион Copart",
       "show_source": false,
       "run_timeout_sec": 300,
       "price_label_alt": "Купить сейчас:",
-      "price_note_alt": "цена выкупа без торгов",
       "show_costs": true,
       "costs_header": "Из чего складывается:",
-      "rewrite_copart_links": false,
       "vin_field": [
         "vin"
       ],
       "show_turnkey_estimate": true,
       "turnkey_label": "Под ключ до Минска:",
-      "turnkey_prefix": "от",
       "turnkey_prefix_alt": "≈",
-      "turnkey_note": "итог зависит от финальной ставки",
       "turnkey_note_alt": "при выкупе без торгов",
       "require_query_match": true,
       "filters": {
         "year_min": 0,
-        "require_market": false
+        "require_market": false,
+        "min_days_to_auction": 1,
+        "max_discount_pct": null
       },
       "group_by_model": true,
       "photo_replace": [
@@ -707,7 +782,46 @@
           "_ful."
         ]
       ],
-      "note_actor": "piotrv1001/copart-listings-scraper: поиск по марке, модели и годам; $0.008 за лот, платформа Apify не оплачивается. 2 модели в день × 6 лотов ≈ 0,10 $ в день."
+      "note_actor": "piotrv1001/copart-listings-scraper: 0,008 $ за лот, 0,015 $ за лот с полной галереей. 2 модели × 5 лотов + 2 галереи ≈ 0,11 $ в день.",
+      "cost_per_item": 0.008,
+      "min_items": 3,
+      "bid_share": {
+        "salvage": [
+          0.35,
+          0.55
+        ],
+        "clean": [
+          0.55,
+          0.75
+        ]
+      },
+      "bid_share_note": "Ожидаемая цена выкупа как доля от оценки Copart (estimated retail value). Поправьте под ваш опыт торгов.",
+      "repair_note": "без учёта ремонта",
+      "exclude_lot_words": [
+        "burn",
+        "fire",
+        "flood",
+        "water",
+        "biohazard",
+        "stripped",
+        "non repairable",
+        "nonrepairable",
+        "certificate of destruction",
+        "parts only",
+        "junk",
+        "scrap"
+      ],
+      "gallery": {
+        "max_per_day": 2,
+        "cost": 0.015,
+        "min_factor": 0.6,
+        "input": {
+          "country": "US",
+          "searchQuery": "{lot}",
+          "includeAllPhotos": true,
+          "maxItems": 1
+        }
+      }
     },
     {
       "name": "mashina.kg",
@@ -770,7 +884,16 @@
         "fetch_every_hours": 6
       },
       "source_label": "mashina.kg",
-      "show_source": false
+      "show_source": false,
+      "check_alive": true,
+      "exclude_condition": [
+        "нерастаможен",
+        "не растаможен",
+        "без растаможки",
+        "не на ходу",
+        "на запчасти",
+        "под восстановление"
+      ]
     }
   ],
   "value_map": {
@@ -838,7 +961,7 @@
     "start": "09:00",
     "end": "21:30",
     "min_interval_min": 20,
-    "max_interval_min": 60,
+    "max_interval_min": 80,
     "daily_limit": 10,
     "max_per_run": 1,
     "overdue_grace_min": 30,
@@ -848,10 +971,195 @@
     "max_retry_after_wait_sec": 60,
     "skipped_keep_days": 3,
     "model_daily_limit": 1,
-    "model_repeat_days": 3
+    "model_repeat_days": 7,
+    "active_hours": [
+      7,
+      23
+    ],
+    "similar_days": 21
   },
   "engine_defaults_note": "Типовой объём двигателя (см³), если площадка не дала объём: [«марка модель», «diesel»/«petrol»/null, см³]. В посте такой объём помечается «≈».",
   "engine_defaults": [
+    [
+      "bmw x5 m50i",
+      null,
+      4395
+    ],
+    [
+      "bmw x5 50i",
+      null,
+      4395
+    ],
+    [
+      "bmw x3 40i",
+      null,
+      2998
+    ],
+    [
+      "bmw x3 m40i",
+      null,
+      2998
+    ],
+    [
+      "bmw 3 m340",
+      null,
+      2998
+    ],
+    [
+      "bmw 3 340",
+      null,
+      2998
+    ],
+    [
+      "bmw 5 540",
+      null,
+      2998
+    ],
+    [
+      "bmw 5 m550i",
+      null,
+      4395
+    ],
+    [
+      "bmw x5",
+      "diesel",
+      2993
+    ],
+    [
+      "bmw x3 30d",
+      "diesel",
+      2993
+    ],
+    [
+      "gle350",
+      "petrol",
+      1991
+    ],
+    [
+      "gle300",
+      "diesel",
+      1993
+    ],
+    [
+      "gle63",
+      null,
+      3982
+    ],
+    [
+      "glc43",
+      "petrol",
+      2996
+    ],
+    [
+      "glc63",
+      null,
+      3982
+    ],
+    [
+      "glc",
+      "diesel",
+      1950
+    ],
+    [
+      "e450",
+      null,
+      2999
+    ],
+    [
+      "e400",
+      "diesel",
+      2925
+    ],
+    [
+      "e53",
+      null,
+      2999
+    ],
+    [
+      "c43",
+      "petrol",
+      2996
+    ],
+    [
+      "c63",
+      null,
+      3982
+    ],
+    [
+      "audi a6 50",
+      "diesel",
+      2967
+    ],
+    [
+      "audi a6 55",
+      null,
+      2995
+    ],
+    [
+      "audi a6 45",
+      "diesel",
+      2967
+    ],
+    [
+      "audi q5 50",
+      "diesel",
+      2967
+    ],
+    [
+      "audi q7",
+      "diesel",
+      2967
+    ],
+    [
+      "audi q8",
+      "diesel",
+      2967
+    ],
+    [
+      "audi a6",
+      "diesel",
+      1968
+    ],
+    [
+      "audi q5",
+      "diesel",
+      1968
+    ],
+    [
+      "audi a4",
+      "diesel",
+      1968
+    ],
+    [
+      "lexus rx450h",
+      null,
+      3456
+    ],
+    [
+      "lexus rx350",
+      null,
+      3456
+    ],
+    [
+      "lexus rx300",
+      null,
+      1998
+    ],
+    [
+      "lexus nx300h",
+      null,
+      2494
+    ],
+    [
+      "lexus nx300",
+      null,
+      1998
+    ],
+    [
+      "lexus nx200",
+      null,
+      1998
+    ],
     [
       "land cruiser prado",
       "diesel",
@@ -1108,5 +1416,6 @@
       2261
     ]
   ],
-  "price_icon": ""
+  "price_icon": "",
+  "show_code": true
 }

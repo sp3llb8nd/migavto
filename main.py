@@ -11,6 +11,8 @@ python main.py --publish     опубликовать объявление, ес
 python main.py --status      показать очередь, ближайшие публикации и ошибки
 python main.py --dry         собрать со всех площадок и показать, что попадёт в очередь; ничего не сохраняет
 python main.py --demo        отправить 3 тестовых поста (по одному на страну); база не меняется
+python main.py --auto        основной режим: собрать площадки, у которых подошёл срок, и опубликовать по расписанию
+python main.py --find        найти объявление по коду из поста (переменная FIND_CODE, например KR-47376)
 """
 import atexit
 import glob
@@ -37,6 +39,7 @@ import requests
 TOKEN = os.environ.get("TG_TOKEN", "")
 CHAT = os.environ.get("TG_CHAT", "")
 APIFY = os.environ.get("APIFY_TOKEN", "")
+ADMIN = os.environ.get("TG_ADMIN", "")  # необязательно: служебный чат для менеджеров (ссылка и расчёт по каждому посту)
 DEMO, DRY = "--demo" in sys.argv, "--dry" in sys.argv
 UA = "Mozilla/5.0 (compatible; cars-bot)"
 HANGUL = r"[\uac00-\ud7a3]+"
@@ -60,8 +63,17 @@ def tag(name):
     return TAGS.get(name) or str(name).upper()
 
 
+def scrub(text):
+    """Убирает токены из текста: журнал и state.json лежат в открытом репозитории, а сетевые ошибки содержат адрес с токеном."""
+    text = str(text)
+    for secret in (TOKEN, APIFY):
+        if secret:
+            text = text.replace(secret, "***")
+    return re.sub(r"(apify_api_|bot\d{6,}:)[\w-]+", r"\1***", text)
+
+
 def log(t, msg):
-    line = f"[{t}] {msg}"
+    line = scrub(f"[{t}] {msg}")
     print(line, flush=True)
     SUMMARY.append(line)
 
@@ -74,7 +86,9 @@ def _demo(src, i, title, make, model, year, km, price, market, engine, notes):
         "src": src, "id": f"demo:{src}:{i}", "title": title, "make": make, "model": model, "country": DEMO_COUNTRY[src],
         "price_usd": {"Encar": price - 9000, "Copart": price - 8000, "mashina.kg": price - 2600}[src],
         "price_src": None, "currency_src": "USD", "rate": None, "price_kind": "main",
-        "costs": {"delivery": 4000, "customs": 4000} if src == "Copart" else None,
+        "costs": {"delivery": 4000, "customs": 4000} if src == "Copart" else None, "salvage": src == "Copart",
+        "bid_range": [price - 9500, price - 6500] if src == "Copart" else None,
+        "price_range": [price - 1500, price + 1500] if src == "Copart" else None,
         "year": year, "km": km, "price": price, "market": market, "url": "https://example.com",
         "photos": [f"https://picsum.photos/seed/{src}{i}{n}/800/600" for n in range(3)],
         "engine": engine, "transmission": "автомат", "drive": "передний", "color": "чёрный", "notes": notes,
@@ -325,9 +339,16 @@ def save_state(state):
                       if not (r.get("status") == "skipped" and (r.get("processed_at") or "")[:10] < cut)}
     state["prices"] = {k: dict(list(v.items())[-300:]) for k, v in state["prices"].items()}
     state["legacy_sent"] = dict(sorted(state.get("legacy_sent", {}).items())[-7:])
+    if MARKET.get("mode", "off") != "off":
+        state["prices"] = {}  # история цен нужна только без таблицы av.by
+    old = (date.today() - timedelta(days=60)).isoformat()
+    for r in state["items"].values():  # давно опубликованное: оставляем только то, что нужно для защиты от повторов
+        if r.get("status") == "published" and (r.get("published_at") or "9")[:10] < old:
+            for k in ("calc", "discovered_at", "processed_at", "queued_at", "scheduled_at", "started_at", "score", "car"):
+                r.pop(k, None)
     tmp = STATE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False)
+        f.write(scrub(json.dumps(state, ensure_ascii=False, separators=(",", ":"))))
     os.replace(tmp, STATE_FILE)
 
 
@@ -347,6 +368,12 @@ def subst(x, subs, enc=False):
 
 
 APIFY_API = "https://api.apify.com/v2"
+BUDGET = {}   # {"factor": доля от обычного объёма сбора, чтобы бесплатного лимита хватило до конца месяца}
+QUERIES = {}  # история запросов по площадкам: когда запускался и сколько раз подряд ничего не нашёл
+
+
+def apify_auth():
+    return {"Authorization": f"Bearer {APIFY}"}
 
 
 def apify_error(r):
@@ -361,8 +388,8 @@ def apify_start(actor, inp, timeout_sec=600):
     """Запуск актора без ожидания (run-sync обрывается через 300 с, а резидентные прокси бывают медленнее)."""
     if not APIFY:
         raise ValueError("не задан секрет APIFY_TOKEN")
-    r = requests.post(f"{APIFY_API}/acts/{actor}/runs", params={"token": APIFY, "timeout": int(timeout_sec)},
-                      json=inp, timeout=60)
+    r = requests.post(f"{APIFY_API}/acts/{actor}/runs", params={"timeout": int(timeout_sec)},
+                      headers=apify_auth(), json=inp, timeout=60)
     if not r.ok:
         raise ValueError(apify_error(r))
     return r.json()["data"]
@@ -371,7 +398,8 @@ def apify_start(actor, inp, timeout_sec=600):
 def apify_wait(run, deadline):
     while run.get("status") in ("READY", "RUNNING") and time.time() < deadline:
         try:
-            r = requests.get(f"{APIFY_API}/actor-runs/{run['id']}", params={"token": APIFY, "waitForFinish": 60}, timeout=90)
+            r = requests.get(f"{APIFY_API}/actor-runs/{run['id']}", params={"waitForFinish": 60},
+                             headers=apify_auth(), timeout=90)
             if r.ok:
                 run = r.json()["data"]
                 continue
@@ -383,34 +411,71 @@ def apify_wait(run, deadline):
 
 def apify_abort(run):
     try:
-        requests.post(f"{APIFY_API}/actor-runs/{run['id']}/abort", params={"token": APIFY}, timeout=30)
+        requests.post(f"{APIFY_API}/actor-runs/{run['id']}/abort", headers=apify_auth(), timeout=30)
     except requests.RequestException:
         pass
 
 
 def apify_items(run):
     r = requests.get(f"{APIFY_API}/datasets/{run['defaultDatasetId']}/items",
-                     params={"token": APIFY, "clean": "true", "format": "json"}, timeout=120)
+                     params={"clean": "true", "format": "json"}, headers=apify_auth(), timeout=120)
     if not r.ok:
         raise ValueError(apify_error(r))
     return r.json() or []
 
 
-def apify_budget():
-    """Сколько потрачено из месячного лимита Apify: частая причина «тишины» Encar и Copart."""
+def planned_cost(src):
+    """Сколько стоит полный дневной сбор площадки по ценам из её описания (config.json → cost_per_item)."""
+    g = src.get("gallery") or {}
+    return (int(src.get("runs_per_day", 3)) * int((src.get("input") or {}).get("maxItems", 0)) * src.get("cost_per_item", 0)
+            + g.get("max_per_day", 0) * g.get("cost", 0))
+
+
+def apify_budget(srcs=()):
+    """Расход Apify за месяц и доля сбора, при которой лимита хватит до конца расчётного месяца."""
+    BUDGET.clear()
     try:
-        r = requests.get(f"{APIFY_API}/users/me/limits", params={"token": APIFY}, timeout=30)
+        r = requests.get(f"{APIFY_API}/users/me/limits", headers=apify_auth(), timeout=30)
         d = r.json().get("data", {}) if r.ok else {}
         used, lim = pick(d, "current.monthlyUsageUsd"), pick(d, "limits.maxMonthlyUsageUsd")
-        if isinstance(used, (int, float)) and isinstance(lim, (int, float)) and lim:
-            log("APIFY", f"Израсходовано {used:.2f} $ из {lim:.2f} $ в этом месяце"
-                + (" — ⚠️ лимит почти исчерпан, запуски Encar и Copart будут отклоняться" if used >= lim * 0.9 else ""))
-            return used, lim
-        if not r.ok:
-            log("APIFY", f"⚠️ Не удалось проверить баланс: {apify_error(r)}")
+        if not (isinstance(used, (int, float)) and isinstance(lim, (int, float)) and lim):
+            if not r.ok:
+                log("APIFY", f"⚠️ Не удалось проверить баланс: {apify_error(r)}")
+            return None
+        end, left = parse_date(pick(d, "monthlyUsageCycle.endAt")), None
+        if end:
+            left = max(1, (date.fromisoformat(end) - date.today()).days + 1)
+        plan_day = sum(planned_cost(s) for s in srcs)
+        msg = f"Израсходовано {used:.2f} $ из {lim:.2f} $ в этом месяце"
+        BUDGET.update(used=used, lim=lim)
+        if left and plan_day:
+            allow = max(0.0, lim * 0.97 - used) / left
+            BUDGET["factor"] = min(1.0, allow / plan_day)
+            msg += f"; до обновления лимита {left} дн., на день можно {allow:.2f} $, полный сбор стоит {plan_day:.2f} $"
+            if BUDGET["factor"] < 1:
+                msg += f" — собираю {BUDGET['factor'] * 100:.0f}% от полного объёма"
+        elif used >= lim * 0.9:
+            msg += " — ⚠️ лимит почти исчерпан"
+        log("APIFY", msg)
+        return used, lim
     except Exception as e:
         log("APIFY", f"⚠️ Не удалось проверить баланс: {str(e)[:120]}")
     return None
+
+
+def day_volume(src):
+    """(запросов, объявлений в запросе) на сегодня с учётом остатка лимита Apify. (0, 0) — денег не осталось."""
+    runs, items = int(src.get("runs_per_day", 3)), int((src.get("input") or {}).get("maxItems", 5))
+    cost, factor = src.get("cost_per_item", 0), BUDGET.get("factor", 1.0)
+    if factor >= 1 or not cost:
+        return runs, items
+    low = min(items, int(src.get("min_items", 3)))
+    target = runs * items * cost * factor
+    while runs > 1 and runs * low * cost > target:
+        runs -= 1
+    if runs * low * cost > target * 1.5:
+        return 0, 0
+    return runs, max(low, min(items, int(target / (runs * cost))))
 
 
 def run_apify(actor, inp, budget_sec, label=""):
@@ -448,9 +513,11 @@ def tr(s):
     for k in sorted(tmap, key=len, reverse=True):
         s = s.replace(k, tmap[k])
     s = re.sub(r"\d+\s*세대", " ", s)  # «3세대» (поколение)
+    s = re.sub(r"(\d+)\s*인승", r"\1 мест", s)  # «7인승» → «7 мест»
     for w in re.findall(HANGUL, s):
         UNKNOWN_KO[w] += 1
-    return " ".join(re.sub(HANGUL, " ", s).split())
+    s = re.sub(r"\(\s*[^\w)]*\)", " ", re.sub(HANGUL, " ", s))  # «LPG( )» после перевода → «LPG»
+    return re.sub(r"\s+[-/]+(?=\s|$)|(?<=\s)[-/]+\s+|(?<=\w)-(?=\s|$)", " ", " ".join(s.split())).replace("  ", " ").strip()
 
 
 def vmap(v):
@@ -476,6 +543,12 @@ def parse_year(v):
         return int(str(v).strip()[:4])
     m = re.search(r"(?<!\d)(?:19|20)\d{2}(?!\d)", str(v))
     return int(m.group(0)) if m else None
+
+
+def parse_made(v):
+    """Год и месяц выпуска, если площадка их дала: 202105 или «2021-05» → «2021-05». Иначе None."""
+    m = re.fullmatch(r"\s*((?:19|20)\d{2})[-./]?(0[1-9]|1[0-2])(?:\.0)?\s*", str(v if v is not None else ""))
+    return f"{m.group(1)}-{m.group(2)}" if m else None
 
 
 def engine_cc(v):
@@ -519,11 +592,12 @@ DIESEL_WORDS = ("дизел", "diesel", "디젤")
 def default_cc(src, text, fuel):
     """Типовой объём двигателя модели, если площадка его не дала (Encar в списке объявлений объём не отдаёт).
     Правила из config.json → engine_defaults: [«марка модель», «diesel»/«petrol»/null, см³]; первое совпадение."""
-    t = " ".join(str(text or "").lower().replace("-", " ").split())
+    t = " " + re.sub(r"[^a-z0-9а-я.]+", " ", str(text or "").lower()) + " "
     diesel = any(w in str(fuel or "").lower() for w in DIESEL_WORDS)
     for rule in src.get("engine_defaults") or CFG.get("engine_defaults") or []:
         match, kind, cc = rule
-        if match.lower().replace("-", " ") in t and (kind is None or (kind == "diesel") == diesel):
+        words = [re.escape(w) + ("(?= )" if len(w) <= 2 else "") for w in re.split(r"[^a-z0-9а-я.]+", match.lower()) if w]
+        if re.search(r"(?<= )" + r".* ".join(words), t) and (kind is None or (kind == "diesel") == diesel):
             return cc
     return None
 
@@ -562,32 +636,100 @@ def vin_fill(raws, src, t):
 EV_WORDS = {"ev", "electric", "электро", "электричество", "электромобиль", "전기"}
 
 
-def customs_usd(year, cc, fuel, value_usd):
+def age_band(year, made=None):
+    """Возраст на день растаможки (сегодня + дорога): young — до 3 лет, mid — 3–5 лет, old — старше 5 лет.
+    Считается от даты выпуска: известен месяц — 15-е число, известен только год — 1 июля (правило ЕАЭС)."""
+    C = CFG["customs"]
+    y, m, d = (int(made[:4]), int(made[5:7]), 15) if made else (int(year), 7, 1)
+    arrive = date.today() + timedelta(days=C.get("arrival_days", 0))
+    if arrive <= date(y + C["young_under_years"], m, d):
+        return "young"
+    return "mid" if arrive <= date(y + C["mid_max_years"], m, d) else "old"
+
+
+def customs_usd(year, cc, fuel, value_usd, made=None):
     """Растаможка физлица в Беларуси, USD: пошлина (с льготой) + таможенный сбор + утильсбор.
     Ставки, сборы и курсы НБРБ берутся из config.json → customs."""
     C = CFG["customs"]
     if any(todo(C.get(k)) for k in ("byn_per_usd", "byn_per_eur")):
         raise ValueError("в config.json → customs не заданы курсы НБРБ")
     eur_usd = C["byn_per_eur"] / C["byn_per_usd"]
-    age = date.today().year - year
-    young = age < C["young_under_years"]
+    band = age_band(year, made)
     if (fuel or "").strip().lower() in EV_WORDS:  # только чистый электромобиль; гибриды считаются по объёму
-        if date.today().year > C.get("ev_zero_until_year", 0):
-            raise ValueError("правила для электромобилей на этот год не заданы")
-        duty_eur = 0.0
+        v_eur = (value_usd + C.get("value_add_usd", 0)) / eur_usd
+        duty_eur = v_eur * C.get("ev_duty_pct", 15) / 100
+        if band == "old":  # освобождение от НДС — только до 5 лет
+            duty_eur += (v_eur + duty_eur) * C.get("ev_vat_old_pct", 20) / 100
     else:
         if not cc:
             raise ValueError("нет объёма двигателя (поле engine_cc), растаможку посчитать нельзя")
-        if young:
+        if band == "young":
             v_eur = (value_usd + C.get("value_add_usd", 0)) / eur_usd
             row = next(r for r in C["young"] if r[0] is None or v_eur <= r[0])
             duty_eur = max(v_eur * row[1], cc * row[2])
         else:
-            table = C["mid"] if age <= C["mid_max_years"] else C["old"]
-            duty_eur = cc * next(r for r in table if r[0] is None or cc <= r[0])[1]
+            duty_eur = cc * next(r for r in C[band] if r[0] is None or cc <= r[0])[1]
     duty_usd = duty_eur * eur_usd * (1 - C.get("duty_discount", 0))
-    fees_byn = C["customs_fee_byn"] + (C["util_fee_young_byn"] if young else C["util_fee_old_byn"])
+    fees_byn = C["customs_fee_byn"] + (C["util_fee_young_byn"] if band == "young" else C["util_fee_old_byn"])
     return duty_usd + fees_byn / C["byn_per_usd"]
+
+
+# ---------- лоты Copart: оценка выкупа, повреждения, документы ----------
+def walk(obj, path=""):
+    """Все пары «имя поля — значение» ответа площадки, включая вложенные."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from walk(v, f"{path}.{k}" if path else str(k))
+    elif isinstance(obj, list):
+        for v in obj[:20]:
+            yield from walk(v, path)
+    else:
+        yield path, obj
+
+
+def lot_value(raw, src):
+    """Стоимость целой машины по оценке Copart (estimated retail value)."""
+    v = parse_number(pick(raw, src["fields"].get("est_value")))
+    if v and v > 0:
+        return v
+    for rx in (r"retail\w*value|est\w*retail", r"cash\w*value|\bacv\b"):
+        for k, x in walk(raw):
+            n = parse_number(x) if re.search(rx, k, re.I) else None
+            if n and n >= 500:
+                return n
+    return None
+
+
+def lot_reject(raw, src):
+    """Лоты, которые нет смысла везти: пожар, затопление, разукомплектован, документы «только на запчасти», лот в Канаде."""
+    text = " ".join(str(v) for k, v in walk(raw) if v and re.search(r"damage|title|condition|brand", k, re.I))
+    text = f"{text} {raw.get('url') or raw.get('lotUrl') or ''}".lower().replace("_", " ").replace("-", " ")
+    for w in src.get("exclude_lot_words", []):
+        if re.search(r"\b" + re.escape(w.lower()) + r"\b", text):
+            return f"повреждение или документы: {w}"
+    land = {str(v).strip().upper() for k, v in walk(raw) if re.search(r"country", k, re.I) and v}
+    if land & {"CA", "CAN", "CANADA"} or re.search(r"-(?:qc|on|ab|bc|ns|nb|mb|sk|nl|pe)-[a-z]+(?:-[a-z]+)*$", str(raw.get("url") or "")):
+        return "лот не в США"
+    return None
+
+
+def lot_clean(raw):
+    """Чистый документ (clean title): такие лоты уходят дороже, чем страховые salvage."""
+    url = str(raw.get("url") or "").lower()
+    if "/salvage-" in url:
+        return False
+    text = " ".join(str(v) for k, v in walk(raw) if v and re.search(r"title", k, re.I) and k.lower() != "title").upper()
+    return "SALVAGE" not in text and ("clean-title" in url or "CLEAN" in text or not text)
+
+
+def lot_bid_range(raw, src, bid):
+    """Ожидаемая цена выкупа: доля от оценки Copart (config.json → bid_share). Стартовая ставка (15–300 $) ценой не считается."""
+    value = lot_value(raw, src)
+    if not value:
+        raise ValueError("нет оценки лота: стоимость выкупа не посчитать")
+    lo, hi = src["bid_share"]["clean" if lot_clean(raw) else "salvage"]
+    low = max(value * lo, bid or 0)
+    return low, max(value * hi, (bid or 0) * 1.25, low * 1.15)
 
 
 def normalize(raw, src):
@@ -606,7 +748,18 @@ def normalize(raw, src):
         raise KeyError(f"в config.json для «{src['name']}» не настроены поля {missing}; "
                        f"в ответе площадки есть поля: {list(raw)[:30]}")
     price_src, year, kind = parse_number(get("price")), parse_year(get("year")), "main"
-    if (not price_src or price_src <= 0) and f.get("price_alt"):  # запасное поле: манвоны (Encar), «купить сейчас» (Copart)
+    made, bids = parse_made(get("year")), None
+    if src.get("bid_share"):  # аукцион: «купить сейчас» — точная цена, иначе — ожидаемая цена выкупа, а не текущая ставка
+        why = lot_reject(raw, src)
+        if why:
+            raise ValueError("лот исключён — " + why)
+        alt = parse_number(pick(raw, f["price_alt"])) if f.get("price_alt") else None
+        if alt and alt >= max(price_src or 0, src.get("min_price", 0)):
+            price_src, kind = alt, "alt"
+        else:
+            bids = lot_bid_range(raw, src, price_src)
+            price_src, kind = sum(bids) / 2, "est"
+    elif (not price_src or price_src <= 0) and f.get("price_alt"):  # запасное поле: манвоны (Encar), «купить сейчас» (Copart)
         alt = parse_number(pick(raw, f["price_alt"]))
         price_src, kind = (alt * f.get("price_alt_mult", 1), "alt") if alt else (None, kind)
     cur = (src.get("price_currency") or "USD").upper()
@@ -618,6 +771,9 @@ def normalize(raw, src):
         raise ValueError("нет цены (у лота Copart нет ни ставки, ни цены «купить сейчас»)")
     if price_src in (src.get("invalid_prices") or []) or price_src < src.get("min_price", 0):
         raise ValueError(f"цена {fmt(price_src)} {cur} похожа на заглушку площадки: объявление пропущено")
+    for k, v in walk(raw):  # лизинг и аренда на Encar: в цене только взнос, а не стоимость машины
+        if re.search(r"sell|sale.?type|lease|rent", k, re.I) and str(v).strip().lower() in ("리스", "렌트", "lease", "rent", "rental"):
+            raise ValueError("лизинг или аренда: в цене только взнос")
     tk = src["turnkey"]
     usd, rate = to_usd(price_src * src.get("price_mult", 1), cur, src)  # перевод в доллары: один раз
     ccf = f.get("engine_cc")
@@ -628,9 +784,16 @@ def normalize(raw, src):
     if not cc and (fuel or "").strip().lower() not in EV_WORDS:
         cc = default_cc(src, " ".join((txt("make"), txt("model"), txt("title"), tr(txt("make")), tr(txt("model")))), fuel)
         est = bool(cc)
-    extra = customs_usd(year, cc, fuel, usd) if tk.get("customs") else 0
-    price = round((usd * tk["mult"] + tk["add_usd"] + extra) / 10) * 10
+    duty = lambda v: customs_usd(year, cc, fuel, v, made) if tk.get("customs") else 0
+    total = lambda v: v * tk["mult"] + tk["add_usd"] + duty(v)
+    extra = duty(usd)
+    price, price_range = round(total(usd) / 10) * 10, None
+    if bids:
+        price_range = [int(round(total(b) / 100) * 100) for b in bids]
+        bids = [int(round(b / 100) * 100) for b in bids]
     km = num(get("km"))
+    if km == 0 and date.today().year - year >= 2:
+        km = None  # «0 км» у немолодой машины — пробег просто не указан
     ph = get("photos") or get("photo")
     if isinstance(ph, str):
         ph = [ph]
@@ -655,12 +818,13 @@ def normalize(raw, src):
         if v in (None, "", 0, "0", False, [], {}):
             continue
         notes.append(f"{n.get('icon', '•')} " + str(n.get("text", "")).replace("{}", vmap(tr(v)) if isinstance(v, str) else str(v)))
-    title = tr(txt("title"))[:120]
+    title = re.sub(r"\b(\w+)( \1\b)+", r"\1", tr(txt("title")), flags=re.I)[:120]  # «Mustang Mustang» → «Mustang»
     return {
         "src": src["name"], "id": f"{src['name']}:{get('id')}",
         "title": nice_case(title) if src.get("nice_case") else title,
         "make": tr(txt("make")), "model": tr(txt("model")), "price": price, "year": year,
-        "price_src": price_src, "currency_src": cur, "rate": rate, "price_usd": round(usd), "price_kind": kind,
+        "price_src": price_src, "currency_src": cur, "rate": rate, "price_usd": round(usd), "price_kind": kind, "made": made,
+        "bid_range": bids, "price_range": price_range, "salvage": bool(src.get("bid_share")) and not lot_clean(raw),
         "rate_source": (RATES.get("KRW") or {}).get("source") if rate else None,
         "costs": {"delivery": tk["add_usd"], "customs": round(extra)} if tk.get("customs") else None,
         "auction_date": auction, "country": src.get("country", ""),
@@ -697,7 +861,8 @@ def fetch(src):
 def reason_cat(msg):
     """Короткая причина отказа для воронки."""
     m = str(msg).lower()
-    for k, cat in (("курс", "нет курса вон"), ("объём", "нет объёма двигателя"), ("заглуш", "цена-заглушка"),
+    for k, cat in (("курс", "нет курса вон"), ("объём", "нет объёма двигателя"), ("заглуш", "цена-заглушка"), ("лот исключён", "пожар, затопление, на запчасти или не США"),
+                   ("оценки лота", "нет оценки Copart"), ("лизинг", "лизинг или аренда"),
                    ("нет цены", "нет цены или ставки"), ("год", "нет года"), ("не настроены поля", "поля не совпали с ответом площадки"),
                    ("двойная", "ошибка настройки валюты"), ("валют", "валюта не поддерживается")):
         if k in m:
@@ -726,7 +891,7 @@ def read_entries(src):
                 text += "\n" + f2.read()
         for ln in text.splitlines():
             key, sep, url = ln.strip().partition(" — ")
-            if sep and url.startswith("http"):
+            if sep and url.startswith("http") and "..." not in url:  # «...» — пример из пояснения, а не ссылка
                 by_url.setdefault(url.strip(), []).append(key.strip())
         if src.get("group_by_model"):  # Copart: актор ищет по марке, модели и годам, а не по ссылке
             models = {}
@@ -765,6 +930,9 @@ def read_entries(src):
     if ymin:  # запросы только по годам ниже минимального — пустая трата Apify: все машины всё равно отсеются
         entries = [e for e in entries if not e["keys"] or any(int(k.rpartition("|")[2]) >= ymin for k in e["keys"]
                                                               if k.rpartition("|")[2].isdigit())]
+        for e in entries:
+            if isinstance(e["subs"].get("yearFrom"), int):
+                e["subs"]["yearFrom"] = min(max(e["subs"]["yearFrom"], ymin), e["subs"]["yearTo"])
     ob = {b.lower() for b in src.get("enabled_brands", [])}
     entries = [e for e in entries if not ob or e["brand"].lower() in ob or "url" in e["subs"]]
     if src.get("links_file") and src.get("entries_format") != "links" and os.path.exists(src["links_file"]):
@@ -785,21 +953,28 @@ def copart_url(url, src):
     return "https://www.copart.com/lotSearchResults?free=true&query=" + requests.utils.quote(f"{year} {make} {model}")
 
 
-def pick_batch(entries, runs):
-    """Сегодняшняя порция запросов: по кругу, в зависимости от даты (без хранения состояния).
-    Запросы перемешаны по маркам и моделям, чтобы за день собирались разные машины, а не Audi A4, A6, Q5 подряд."""
-    groups = defaultdict(list)
+def pick_batch(entries, runs, hist=None, rest_days=21):
+    """Порция запросов на сегодня: сначала те, что дольше всех не запускались; марки вперемешку.
+    Запросы, которые в прошлый раз ничего не нашли, отдыхают rest_days дней и не занимают место рабочих."""
+    hist = hist if hist is not None else {}
+    groups, mixed = defaultdict(list), []
     for e in entries:
         groups[e.get("brand", "").lower()].append(e)
-    mixed, lists = [], list(groups.values())
+    lists = list(groups.values())
     while any(lists):
         for g in lists:
             if g:
                 mixed.append(g.pop(0))
-    entries = mixed
-    n = len(entries)
-    start = (date.today().toordinal() * runs) % n if n else 0
-    return [entries[(start + i) % n] for i in range(min(runs, n))]
+    cut = (date.today() - timedelta(days=rest_days)).isoformat()
+    live = [e for e in mixed if not (hist.get(e["label"], {}).get("empty") and hist[e["label"]].get("last", "") > cut)] or mixed
+    live.sort(key=lambda e: hist.get(e["label"], {}).get("last", ""))  # сортировка устойчивая: порядок марок сохраняется
+    out, brands = [], Counter()
+    while live and len(out) < runs:  # за один день — разные марки, пока их хватает
+        e = min(live[:12], key=lambda x: brands[x["brand"]])
+        live.remove(e)
+        brands[e["brand"]] += 1
+        out.append(e)
+    return out
 
 
 def fetch_apify_list(src):
@@ -809,14 +984,21 @@ def fetch_apify_list(src):
     entries = read_entries(src)
     if not entries:
         raise ValueError("в файле нет подходящих запросов (проверьте enabled_brands)")
-    batch = pick_batch(entries, int(src.get("runs_per_day", 3)))
+    n_runs, n_items = day_volume(src)
+    if not n_runs:
+        raise ValueError("бесплатный лимит Apify на этот месяц закончился — сбор возобновится, когда лимит обновится")
+    hist = QUERIES.setdefault(name, {})
+    batch = pick_batch(entries, n_runs, hist, src.get("empty_rest_days", 21))
     log(t, f"Запросов сегодня: {len(batch)} из {len(entries)} — " + "; ".join(e["label"] for e in batch))
     budget = src.get("time_budget_sec", 1500)
     deadline, runs, failed = time.time() + budget, [], 0
     for e in batch:  # все запуски стартуют сразу и работают параллельно
         run_src = dict(src, input=src["input_links"]) if "url" in e["subs"] and src.get("input_links") else src
         try:
-            runs.append((e, apify_start(src["actor"], subst(run_src.get("input", {}), e["subs"]), src.get("run_timeout_sec", 600))))
+            inp = subst(run_src.get("input", {}), e["subs"])
+            if "maxItems" in inp:
+                inp["maxItems"] = min(inp["maxItems"], n_items)
+            runs.append((e, apify_start(src["actor"], inp, src.get("run_timeout_sec", 600))))
         except Exception as ex:
             failed += 1
             log(t, f"⚠️ {e['label']}: запуск не удался — {str(ex)[:200]}")
@@ -824,7 +1006,7 @@ def fetch_apify_list(src):
                 log(t, "⚠️ Похоже, исчерпан лимит Apify: остальные запросы не запускаю")
                 failed = len(batch) - len(runs)
                 break
-    cars, errs = {}, Counter()
+    cars, errs, found = {}, Counter(), {}
     for e, run in runs:
         run = apify_wait(run, deadline)
         status = run.get("status")
@@ -841,7 +1023,9 @@ def fetch_apify_list(src):
             log(t, f"⚠️ {e['label']}: запуск завершился со статусом {status}: {str(run.get('statusMessage') or '')[:200]}")
             if not raw:
                 failed += 1
+                found[e["label"]] = 0
                 continue
+        found[e["label"]] = len(raw)
         STATS[name]["получено"] += len(raw)
         vin_fill(raw, src, t)
         got = 0
@@ -861,6 +1045,14 @@ def fetch_apify_list(src):
             cars.setdefault(c["id"], c)
             got += 1
         log(t, f"{e['label']}: получено {len(raw)}, разобрано {got}")
+    for lab, n in found.items():
+        h = hist.setdefault(lab, {})
+        h["last"] = date.today().isoformat()
+        if n:
+            h["empty"] = 0
+        elif any(found.values()):  # пусто у всех сразу — сбой площадки, а не плохой запрос
+            h["empty"] = h.get("empty", 0) + 1
+            log(t, f"{lab}: ничего не найдено — запрос отдыхает {src.get('empty_rest_days', 21)} дн., вместо него пойдут другие")
     for cat, n in errs.items():
         STATS[name]["разбор: " + cat] += n
     if not cars and failed and failed >= len(batch):
@@ -909,6 +1101,12 @@ def mashina_in_kg(it, src):
     return not any(w.lower() in text for w in src.get("exclude_words", []))
 
 
+def mashina_bad(it, src):
+    """Битые, не на ходу, не растаможенные — по характеристикам и описанию."""
+    text = " ".join([str(it.get("description") or "")] + [str(a.get("value_text") or "") for a in it.get("attributes") or []]).lower()
+    return any(w.lower() in text for w in src.get("exclude_condition", []))
+
+
 def mashina_car(it, src, keys):
     """Объявление mashina.kg → машина в общем формате. keys — позиции таблицы цен, для которых открыта ссылка."""
     ap, A = it.get("analytics_params") or {}, {a.get("slug"): a for a in it.get("attributes") or []}
@@ -919,6 +1117,9 @@ def mashina_car(it, src, keys):
         return None
     if not mashina_in_kg(it, src):
         STATS[src["name"]]["разбор: машина не в Кыргызстане или не в наличии"] += 1
+        return None
+    if mashina_bad(it, src):
+        STATS[src["name"]]["разбор: битая, не на ходу или не растаможена"] += 1
         return None
     tk = src["turnkey"]
     price = round((usd * src.get("price_mult", 1) * tk["mult"] + tk["add_usd"]) / 10) * 10
@@ -931,10 +1132,13 @@ def mashina_car(it, src, keys):
     km = (A.get("mileage") or {}).get("value_number")
     if isinstance(km, (int, float)) and 0 < km < 1000 and year and date.today().year - year >= 2:
         km *= 1000  # продавцы часто пишут пробег в тысячах («108» = 108 000 км); у машины старше года 108 км не бывает
+    if km == 0 and date.today().year - year >= 2:
+        km = None
     steer = (A.get("steering_wheel") or {}).get("value_text") or ""
     notes = [f"🚘 Руль: {steer.lower()}"] if steer and steer.lower() != "слева" else []
     photos = [im.get("big") or im.get("medium") for im in it.get("images") or []]
     return {
+        "rhd": "прав" in steer.lower() or bool(re.search(r"справ|axio|fielder", f"{steer} {title}".lower())),
         "src": src["name"], "id": f"{src['name']}:{it['id']}", "title": title, "make": "", "model": "",
         "price": price, "year": year, "price_src": usd, "currency_src": "USD", "rate": None, "price_usd": round(usd),
         "country": src.get("country", ""), "km": float(km) if isinstance(km, (int, float)) else None,
@@ -1129,6 +1333,13 @@ def market_price(c, state, look):
     return None
 
 
+def code_of(c):
+    """Короткий код машины для клиента и менеджера: KR-47376. Площадку и ссылку не раскрывает."""
+    n = re.sub(r"\D", "", str(c.get("id") or "").partition(":")[2])
+    land = country_of(c)
+    return f"{land}-{n[-5:]}" if land and len(n) >= 5 and CFG.get("show_code", True) else ""
+
+
 # ---------- текст по шаблону ----------
 def render(c):
     s = src_cfg(c["src"])
@@ -1143,10 +1354,14 @@ def render(c):
             return None
         alt = c.get("price_kind") == "alt"
         price_lines = [f"{s.get('price_label_alt' if alt else 'price_label', 'Цена на аукционе:')} {CFG.get('price_icon', '')}{money(c['price_usd'])}"]
-        if s.get("show_turnkey_estimate"):  # ориентировочно выкуп + доставка + растаможка
+        rng = lambda p: f"≈{NBSP}{fmt(p[0])}{NBSP}–{NBSP}{money(p[1])}"
+        repair = s.get("repair_note", "") if c.get("salvage") else ""
+        if c.get("price_range"):  # ожидаемая цена выкупа + доставка + растаможка
+            price_lines = [s.get("turnkey_label", "Под ключ до Минска:"), rng(c["price_range"]), repair]
+        elif s.get("show_turnkey_estimate"):  # ориентировочно выкуп + доставка + растаможка
             pre = s.get("turnkey_prefix_alt", "≈") if alt else s.get("turnkey_prefix", "от")
             price_lines += [f"{s.get('turnkey_label', 'Под ключ до Минска:')} {pre}{NBSP}{money(c['price'])}",
-                            s.get("turnkey_note_alt" if alt else "turnkey_note", "")]
+                            s.get("turnkey_note_alt" if alt else "turnkey_note", ""), repair]
         else:
             price_lines.append(s.get("price_note_alt" if alt else "price_note", ""))
     else:
@@ -1156,11 +1371,13 @@ def render(c):
     costs = []
     if mode == "auction" and s.get("show_costs") and c.get("costs"):
         costs = [s.get("costs_header", "Расходы до Минска (оценка):")]
-        if s.get("show_turnkey_estimate"):
+        if c.get("bid_range"):
+            costs.append(f"• выкуп: {rng(c['bid_range'])}")
+        elif s.get("show_turnkey_estimate"):
             costs.append(f"• {'выкуп' if c.get('price_kind') == 'alt' else 'ставка сейчас'}: {money(c['price_usd'])}")
         costs.append(f"• доставка, оформление: {money(c['costs']['delivery'])}")
         if c["costs"].get("customs"):
-            costs.append(f"• растаможка: ≈{NBSP}{money(c['costs']['customs'])}")
+            costs.append(f"• растаможка: ≈{NBSP}{money(round(c['costs']['customs'] / 10) * 10)}")
     market = []
     if s.get("market_line", True) and c.get("market") and c.get("disc") and c["disc"] > 0:
         market = [f"📊 Средняя на av.by: ≈{NBSP}{money(c['market'])}", f"✅ Выгода: {c['disc']}{NBSP}%"]
@@ -1177,6 +1394,7 @@ def render(c):
         "notes_block": notes, "market_block": "\n".join(html.escape(x) for x in market),
         "market_line": html.escape(market[0]) if market else "", "order_link": esc(CFG.get("order_link")),
         "costs_block": "\n".join(html.escape(x) for x in costs),
+        "code": code_of(c),
         "source_line": html.escape(f"🔎 Источник: {s.get('source_label') or c['src']}") if s.get("show_source", True) else "",
     }
     out = []
@@ -1213,7 +1431,9 @@ def tg(method, files=None, **data):
             msg = str(e)
             if any(w in msg for w in ("NewConnectionError", "Name or service not known", "Failed to resolve", "Connection refused")):
                 return tg_result(error=f"нет соединения с Telegram: {msg[:120]}")
-            return tg_result(error=f"связь оборвалась во время отправки: {msg[:120]}", uncertain=True)
+            if "write operation timed out" in msg:  # запрос не был передан до конца: Telegram его не обработал, повтор безопасен
+                return tg_result(error="не хватило времени на передачу фото", temporary=True)
+            return tg_result(error=f"связь оборвалась во время отправки: {scrub(msg)[:120]}", uncertain=True)
         except requests.exceptions.Timeout as e:
             return tg_result(error=f"Telegram не ответил вовремя: {str(e)[:120]}", uncertain=True)
         except requests.RequestException as e:
@@ -1240,6 +1460,29 @@ def tg(method, files=None, **data):
         log("TELEGRAM", f"⚠️ {method}: {r.status_code} {desc}")
         return tg_result(error=f"{method}: {r.status_code} {desc}", fatal=fatal, temporary=r.status_code >= 500)
     return tg_result(error="ограничение частоты Telegram не снялось")
+
+
+def admin(text):
+    """Служебное сообщение менеджерам (секрет TG_ADMIN). Ошибка здесь не влияет на публикации."""
+    if not ADMIN:
+        return
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", timeout=(15, 30),
+                          data={"chat_id": ADMIN, "text": scrub(text)[:4000], "disable_web_page_preview": "true"})
+        if not r.ok:
+            log("TELEGRAM", f"⚠️ Служебный чат: {r.status_code} {r.text[:150]}")
+    except requests.RequestException as e:
+        log("TELEGRAM", f"⚠️ Служебный чат: {str(e)[:120]}")
+
+
+def gone(url):
+    """Объявление удалено с площадки (404/410). Любой другой ответ — считаем, что машина ещё продаётся."""
+    try:
+        r = requests.get(url, headers={"User-Agent": UA, "Accept-Language": "ru-RU,ru;q=0.9"}, timeout=20, stream=True)
+        r.close()
+        return r.status_code in (404, 410)
+    except requests.RequestException:
+        return False
 
 
 def to_jpeg(b):
@@ -1380,10 +1623,28 @@ def src_filters(name):
     return {**CFG["filters"], **(src_cfg(name).get("filters") or {})}
 
 
+GENERATIONS = {"g30", "g20", "f30", "f15", "c7", "c8", "200", "300"}
+
+
+def canon(name):
+    """«bmw x5 f15» → «bmw x5»: модель без поколения."""
+    w = [x for x in str(name).lower().split() if x not in GENERATIONS]
+    return " ".join(w)
+
+
 def model_id(c):
-    """Модель без года: «volvo xc60», «hyundai sonata» — для чередования моделей в канале."""
+    """Модель без года и поколения, одинаковая для всех площадок: «hyundai sonata», «bmw x5» — для чередования моделей."""
+    for k in c.get("market_keys") or []:
+        return canon(k.rpartition("|")[0])
+    desc, best = tokens(alias(f"{c.get('make', '')} {c.get('model', '')} {c.get('title', '')}")), ""
+    for k in MARKET.get("prices", {}):
+        name, it = canon(k.partition("|")[0]), iter(desc)
+        if len(name) > len(best) and all(t in it for t in tokens(name)):
+            best = name
+    if best:
+        return best
     make, model = ident(c)
-    return f"{make} {model}".strip().lower()
+    return re.sub(r"\s*\(.*", "", f"{make} {model}").strip().lower()
 
 
 def verdict(c, state, look):
@@ -1391,6 +1652,11 @@ def verdict(c, state, look):
     f = src_filters(c["src"])
     if not price_ok(c):
         return "нет корректной цены", "нет корректной цены"
+    if c.get("rhd") and f.get("exclude_rhd", True):
+        return "правый руль", "правый руль: в Беларуси не ставят на учёт"
+    ad = c.get("auction_date")
+    if ad and ad < (date.today() + timedelta(days=f.get("min_days_to_auction", 0))).isoformat():
+        return "торги слишком скоро или уже прошли", f"торги {ad}"
     if c.get("query_match") is False:
         return "не совпадает с запросом", f"{c['title']}: модель или год не из ваших запросов"
     if c["year"] < (f.get("year_min") or 0):
@@ -1410,6 +1676,9 @@ def verdict(c, state, look):
     c["market"] = mp
     d = (mp - c["price"]) / mp
     c["disc"], c["score"] = round(d * 100), d
+    top = f.get("max_discount_pct")
+    if top and d * 100 > top:  # Land Cruiser 300 за 8 700 $ — это задаток, обман или опечатка
+        return "подозрительно низкая цена", f"подозрительно низкая цена: {c['price']} $ при рынке {mp} $"
     need = f.get("min_discount_pct", MARKET.get("min_discount_pct", 10))
     if require and d * 100 < need:
         return f"выгода меньше {need}%", f"выгода {round(d * 100)}% < {need}% (под ключ {c['price']} $, av.by {mp} $)"
@@ -1421,6 +1690,9 @@ def ingest(name, cars, state, now):
     items, st, look = state["items"], STATS[name], {"n": 0}
     fps = {r.get("fp"): r["id"] for r in items.values()
            if r.get("fp") and r.get("status") in ("published", "publishing", "queued", "scheduled", "failed")}
+    recent = (now - timedelta(days=SCHED.get("similar_days", 21))).isoformat()
+    same = {(r["src"], r.get("title"), (r.get("calc") or {}).get("year"), r.get("price")) for r in items.values()
+            if r.get("status") == "published" and (r.get("published_at") or "") >= recent and r.get("calc")}
     for c in cars:
         rid, rec = c["id"], items.get(c["id"])
         if rec and rec.get("status") in ("published", "publishing", "failed"):
@@ -1429,6 +1701,9 @@ def ingest(name, cars, state, now):
         fp = fingerprint(c)
         if fps.get(fp) and fps[fp] != rid:
             st["дубль: переподано с новым ID"] += 1
+            continue
+        if (name, c["title"], c["year"], c["price"]) in same:
+            st["дубль: такая же машина с той же ценой уже была"] += 1
             continue
         c["score"], c["disc"] = score(c, state["prices"])
         state["prices"].setdefault(key(c), {})[rid] = c["price"]
@@ -1469,13 +1744,14 @@ def funnel(name):
 
 def expire(state, now):
     """Объявления, которые слишком долго ждут очереди (машину могли продать) или с прошедшими торгами, снимаются."""
-    ttl = timedelta(hours=SCHED.get("queue_ttl_hours", 72))
     for rec in state["items"].values():
         if rec.get("status") not in ("queued", "scheduled"):
             continue
+        hours = src_rule(rec["src"], "queue_ttl_hours", SCHED.get("queue_ttl_hours", 72))
         qa, ad = parse_dt(rec.get("queued_at"), now.tzinfo), (rec.get("car") or {}).get("auction_date")
-        why = ("торги уже прошли" if ad and ad < now.date().isoformat() else
-               f"устарело: в очереди дольше {SCHED.get('queue_ttl_hours', 72)} ч" if qa and now - qa > ttl else None)
+        soon = (now.date() + timedelta(days=src_filters(rec["src"]).get("min_days_to_auction", 0))).isoformat()
+        why = ("торги уже прошли или вот-вот начнутся" if ad and ad < soon else
+               f"устарело: в очереди дольше {hours} ч" if qa and now - qa > timedelta(hours=hours) else None)
         if why:
             rec.update(status="skipped", skip_reason=why, car=None, scheduled_at=None, processed_at=iso(now))
             log(tag(rec["src"]), f"Снято с очереди: {rec.get('title')} — {why}")
@@ -1523,11 +1799,16 @@ def reflow(state, now, rnd=random):
             r["scheduled_at"] = iso(t)
 
 
+_MODEL = {}
+
+
 def rec_model(r):
-    if r.get("model"):
-        return r["model"]
-    c = r.get("car") or {"title": r.get("title") or "", "year": 0}
-    return model_id(c)
+    """Модель записи; старые записи («hyundai santa», «bmw x5 (g05)») приводятся к общему виду."""
+    k = (r.get("title"), r.get("model"))
+    if k not in _MODEL:
+        car = r.get("car") or {}
+        _MODEL[k] = model_id(car if car.get("title") else {"title": f"{r.get('model') or ''} {r.get('title') or ''}", "year": 0})
+    return _MODEL[k]
 
 
 def plan(state, now, rnd=random):
@@ -1651,6 +1932,14 @@ def publish_due(state, now, rnd=random, saver=None):
     out = {"sent": 0, "fatal": False, "tried": 0}
     for rec in due[:SCHED.get("max_per_run", 1)]:
         c = rec.get("car") or {}
+        if c.get("url") and src_cfg(rec["src"]).get("check_alive") and gone(c["url"]):  # продана, пока ждала очереди: берём замену
+            rec.update(status="skipped", skip_reason="объявление снято с площадки", car=None, scheduled_at=None, processed_at=iso(now))
+            log(tag(rec["src"]), f"Снято с площадки, не публикую: {rec.get('title')}")
+            sub = sorted((r for r in state["items"].values() if r.get("status") == "scheduled"), key=lambda r: r["scheduled_at"])
+            if not sub:
+                continue
+            rec = sub[0]
+            c = rec.get("car") or {}
         rec.update(status="publishing", attempts=rec.get("attempts", 0) + 1, started_at=iso(now))
         if saver:
             saver()  # статус «publishing» на диске до отправки: при падении запуска пост не повторится
@@ -1661,6 +1950,7 @@ def publish_due(state, now, rnd=random, saver=None):
                        car=None, price=c.get("price"), price_usd=c.get("price_usd"), calc=calc_of(c))
             out["sent"] += 1
             log("TELEGRAM", f"Опубликовано: [{tag(rec['src'])}] {rec.get('title')} (message_id {', '.join(map(str, res['ids']))})")
+            admin(f"{code_of(rec)} — {rec.get('title')}\n{rec.get('url')}\nРасчёт: {calc_line(rec)}")
         elif res["skip"]:
             rec.update(status="skipped", skip_reason=res["error"], car=None, scheduled_at=None)
             log("TELEGRAM", f"Пропущено: {rec.get('title')} — {res['error']}")
@@ -1689,10 +1979,55 @@ def publish_due(state, now, rnd=random, saver=None):
 
 
 # ---------- сбор с площадок ----------
+def enrich_gallery(src, state):
+    """Полная галерея фото для лучших лотов Copart: в обычной выдаче у лота одно фото."""
+    g, name, t = src.get("gallery"), src["name"], tag(src["name"])
+    if not g or BUDGET.get("factor", 1.0) < g.get("min_factor", 0.6):
+        return
+    q = sorted((r for r in state["items"].values() if r.get("src") == name and r.get("status") in ("queued", "scheduled")
+                and r.get("car") and not r["car"].get("gallery")), key=lambda r: -(r.get("score") or 0))
+    best, models = [], set()
+    for r in q:
+        if rec_model(r) not in models:
+            models.add(rec_model(r))
+            best.append(r)
+    runs = []
+    for r in best[: g.get("max_per_day", 2)]:
+        lot = r["id"].partition(":")[2]
+        try:
+            runs.append((r, lot, apify_start(src["actor"], subst(g["input"], {"lot": lot}), 180)))
+        except Exception as ex:
+            log(t, f"⚠️ Галерея лота {lot}: {str(ex)[:150]}")
+            break
+    deadline, ok = time.time() + 240, 0
+    for r, lot, run in runs:
+        try:
+            run = apify_wait(run, deadline)
+            if run.get("status") in ("READY", "RUNNING"):
+                apify_abort(run)
+            raw = next((x for x in apify_items(run) if str(pick(x, src["fields"]["id"])) == lot), {})
+        except Exception as ex:
+            log(t, f"⚠️ Галерея лота {lot}: {str(ex)[:150]}")
+            continue
+        ims = [(im.get("fullUrl") or im.get("highResUrl") or im.get("thumbnailUrl")) if isinstance(im, dict) else im
+               for im in raw.get("images") or []]
+        ims = [u for u in ims if isinstance(u, str) and u.startswith("http")][: CFG.get("max_photos", 10)]
+        if len(ims) > 1:
+            c = r["car"]
+            c.update(photos_backup=c.get("photos") or c.get("photos_backup"), photos=ims, gallery=True)
+            ok += 1
+    if runs:
+        log(t, f"Полная галерея фото: получена для {ok} из {len(runs)} лотов")
+
+
+
 def fetch_due(src, state, now, force):
     if force:
         return True
-    last = parse_dt((state["fetch"].get(src["name"]) or {}).get("last_ok"), now.tzinfo)
+    fs = state["fetch"].get(src["name"]) or {}
+    tried, last = parse_dt(fs.get("last_try"), now.tzinfo), parse_dt(fs.get("last_ok"), now.tzinfo)
+    if fs.get("last_error") and tried and now - tried < timedelta(minutes=src_rule(src["name"], "retry_after_error_min", 60)):
+        return False
     every = src_rule(src["name"], "fetch_every_hours", 24)
     return not last or (now - last).total_seconds() / 3600 >= every - 2  # запас 2 ч на задержки запусков GitHub
 
@@ -1700,8 +2035,12 @@ def fetch_due(src, state, now, force):
 def collect(state, now, force=False):
     """Каждая площадка — отдельно: сбой одной не останавливает остальные, неудачный сбор повторится в следующий запуск."""
     srcs = [s for s in CFG["sources"] if s.get("enabled")]
-    if any(s.get("type") in ("apify", "apify_list") and fetch_due(s, state, now, force) for s in srcs):
-        apify_budget()
+    QUERIES.clear()
+    QUERIES.update(state.setdefault("queries", {}))
+    state["queries"] = QUERIES
+    paid = [s for s in srcs if s.get("type") in ("apify", "apify_list")]
+    if any(fetch_due(s, state, now, force) for s in paid):
+        apify_budget(paid)
     for src in srcs:
         name, t = src["name"], tag(src["name"])
         if not fetch_due(src, state, now, force):
@@ -1720,12 +2059,13 @@ def collect(state, now, force=False):
         try:
             cars = fetch(src)
         except Exception as e:
-            fs["last_error"] = str(e)[:300]
+            fs["last_error"] = scrub(e)[:300]
             log(t, f"⚠️ Ошибка площадки: {str(e)[:300]}")
             funnel(name)
             continue
         log(t, f"Найдено подходящих по разбору: {len(cars)}")
         ingest(name, cars, state, now)
+        enrich_gallery(src, state)
         fs.update(last_ok=iso(now), last_error=None, last_count=len(cars))
         funnel(name)
 
@@ -1734,7 +2074,7 @@ def collect(state, now, force=False):
 def calc_of(c):
     """Короткая запись расчёта цены для проверки (хранится и после публикации)."""
     return {k: c.get(k) for k in ("price_src", "currency_src", "rate", "price_usd", "price", "costs", "engine_cc",
-                                  "engine_est", "year", "market", "disc", "price_kind")}
+                                  "engine_est", "year", "made", "fuel", "market", "disc", "price_kind", "bid_range", "price_range")}
 
 
 def calc_line(r):
@@ -1751,6 +2091,8 @@ def calc_line(r):
         parts.append(f"{fmt(k['price_src'])} {k.get('currency_src')} / курс {k['rate']:g} = {fmt(usd)} $")
     else:
         parts.append(f"цена {fmt(usd)} $")
+    if k.get("bid_range"):
+        parts[-1] = f"ожидаемый выкуп {fmt(k['bid_range'][0])}–{fmt(k['bid_range'][1])} $ (середина {fmt(usd)} $)"
     costs = k.get("costs") or {}
     delivery = costs.get("delivery", tk.get("add_usd", 0))
     customs = costs.get("customs")
@@ -1759,9 +2101,9 @@ def calc_line(r):
     parts.append(f"+ доставка и оформление {fmt(delivery)} $")
     if tk.get("customs"):
         cc = k.get("engine_cc")
-        parts.append(f"+ растаможка ≈{fmt(customs or 0)} $" + (f" ({'≈' if k.get('engine_est') else ''}{cc} см³, {k.get('year')} г.)" if cc else ""))
-    if src.get("price_mode") == "auction":
-        parts.append(f"(в посте — цена аукциона {fmt(usd)} $, «под ключ» ≈{fmt(total)} $ только для отбора)")
+        parts.append(f"+ растаможка ≈{fmt(customs or 0)} $" + (f" ({'≈' if k.get('engine_est') else ''}{cc} см³, выпуск {k.get('made') or k.get('year')})" if cc else ""))
+    if k.get("price_range"):
+        parts.append(f"= под ключ {fmt(k['price_range'][0])}–{fmt(k['price_range'][1])} $")
     else:
         parts.append(f"= под ключ {fmt(total)} $")
     if k.get("market"):
@@ -1772,10 +2114,10 @@ def calc_line(r):
 def report(state, now):
     items = list(state["items"].values())
     pubs = sorted((r for r in items if r.get("status") == "published" and r.get("published_at")),
-                  key=lambda r: r["published_at"])[-12:]
+                  key=lambda r: r["published_at"])[-30:]
     for r in pubs:
         log(tag(r["src"]), f"Опубликовано {r['published_at'][8:10]}.{r['published_at'][5:7]} {r['published_at'][11:16]}: "
-                           f"{r.get('title')} — {r.get('url') or 'ссылки нет'}")
+                           f"{code_of(r)} {r.get('title')} — {r.get('url') or 'ссылки нет'}")
         log(tag(r["src"]), "   Расчёт: " + calc_line(r))
     for r in sorted((r for r in items if r.get("status") in ("scheduled", "queued")), key=lambda r: r.get("scheduled_at") or "9")[:20]:
         log(tag(r["src"]), f"{'Запланировано ' + r['scheduled_at'][11:16] if r.get('scheduled_at') else 'В очереди'}: "
@@ -1799,6 +2141,34 @@ def report(state, now):
     for name, fs in state.get("fetch", {}).items():
         log(tag(name), f"Последний успешный сбор: {fs.get('last_ok') or 'не было'}; "
                        f"последняя ошибка: {fs.get('last_error') or 'нет'}")
+
+
+def find_code(state):
+    """Поиск объявления по коду из поста: ссылка на площадку и расчёт цены."""
+    want = re.sub(r"[^A-Z0-9]", "", os.environ.get("FIND_CODE", "").upper())
+    hits = [r for r in state["items"].values() if want and re.sub(r"\W", "", code_of(r)) == want]
+    for r in hits:
+        log(tag(r["src"]), f"{code_of(r)}: {r.get('title')} — {r.get('url')} ({r.get('status')}, {(r.get('published_at') or '')[:16]})")
+        log(tag(r["src"]), "   Расчёт: " + calc_line(r if r.get("calc") else dict(r, calc=calc_of(r.get("car") or {}))))
+    if not hits:
+        log("БАЗА", f"Код «{want or 'не указан'}» не найден")
+
+
+def alerts(state, now):
+    """Предупреждения в служебный чат, каждое не чаще раза в день."""
+    seen, today, out = state.setdefault("alerts", {}), now.date().isoformat(), {}
+    for s in CFG["sources"]:
+        fs = state["fetch"].get(s["name"]) or {}
+        ok = parse_dt(fs.get("last_ok"), now.tzinfo)
+        if s.get("enabled") and ok and now - ok > timedelta(hours=36):
+            out["src:" + s["name"]] = f"⚠️ {s['name']}: нет новых объявлений больше суток. Ошибка: {fs.get('last_error') or 'нет данных'}"
+    if BUDGET.get("lim") and BUDGET["used"] >= BUDGET["lim"] * 0.9:
+        out["apify"] = f"⚠️ Apify: израсходовано {BUDGET['used']:.2f} $ из {BUDGET['lim']:.2f} $. Encar и Copart скоро остановятся до обновления лимита"
+    for k, text in out.items():
+        if seen.get(k) != today:
+            seen[k] = today
+            log("SCHEDULER", text)
+            admin(text)
 
 
 def write_summary():
@@ -1856,7 +2226,7 @@ def run_demo():
 
 def main():
     mode = next((a[2:] for a in sys.argv[1:] if a.startswith("--")), "publish")
-    if mode not in ("publish", "auto", "fetch", "fetch-all", "status", "dry", "demo"):
+    if mode not in ("publish", "auto", "fetch", "fetch-all", "status", "dry", "demo", "find"):
         sys.exit(f"Неизвестный режим --{mode}")
     if mode in ("publish", "demo", "auto") and not (TOKEN and CHAT):
         sys.exit("Не заданы TG_TOKEN и TG_CHAT")
@@ -1902,12 +2272,39 @@ def load_nbrb(state):
         log("КУРС", f"⚠️ Курсы НБРБ от {rd} устарели: обновите customs.byn_per_usd и customs.byn_per_eur в config.json")
 
 
+RULES = 2  # версия правил расчёта и отбора: при её смене очередь собирается заново
+
+
+def apply_rules(state, now):
+    """Правила расчёта поменялись: машины в очереди посчитаны по-старому, поэтому снимаются, а площадки опрашиваются снова."""
+    if state.get("rules") == RULES:
+        return
+    n = 0
+    for r in state["items"].values():
+        if r.get("status") in ("queued", "scheduled"):
+            r.update(status="skipped", skip_reason="пересчёт по новым правилам", car=None, scheduled_at=None, processed_at=iso(now))
+            n += 1
+    for fs in state["fetch"].values():
+        fs.update(last_ok=None, last_error=None)
+    state["rules"] = RULES
+    log("БАЗА", f"Новые правила расчёта: {n} машин в очереди будут пересчитаны, площадки опрашиваются заново")
+
+
 def run_mode(mode):
     now = now_local()
     state = load_state()
-    load_nbrb(state)
+    if mode == "find":
+        return find_code(state)
     if mode == "status":
+        load_nbrb(state)
         return report(state, now)
+    if mode == "auto":  # запасное расписание GitHub срабатывает и ночью: не тратим время и деньги впустую
+        a, b = SCHED.get("active_hours", [0, 24])
+        if not a <= now.hour < b:
+            log("SCHEDULER", f"Сейчас {now:%H:%M}: бот работает с {a}:00 до {b}:00")
+            return
+    load_nbrb(state)
+    apply_rules(state, now)
     recover(state, now)
     fetched = False
     if mode in ("fetch", "fetch-all", "dry", "auto"):
@@ -1935,6 +2332,7 @@ def run_mode(mode):
         return
     if mode in ("publish", "auto"):
         res = publish_due(state, now, saver=lambda: save_state(state))
+        alerts(state, now)
         save_state(state)
         next_publication(state, now)
         if res["fatal"] and not res["sent"]:
