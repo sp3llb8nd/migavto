@@ -904,15 +904,18 @@ def price_bounds(src, keys, year, text):
         return None
     ccs = {default_cc(src, text, fu) for fu in ("бензин", "дизель")} - {None}
 
-    def limit(total):
+    def limit(total, lowest=False):
         x = total - tk["add_usd"]
         for _ in range(8):  # до 3 лет пошлина зависит от цены: подбираем постепенно
             kinds = [(cc, "") for cc in ccs] or [(None, "электро")]
-            duty = min(customs_usd(year, cc, fu, max(x, 0), f"{year}-12") for cc, fu in kinds) if tk.get("customs") else 0
+            # площадка не фильтрует по мотору и месяцу, а пошлина от них зависит: берём пошлину ближе к верхней;
+            # если у модели есть намного более «дорогой» мотор (Palisade 3.8), ориентируемся на обычный
+            ds = [customs_usd(year, cc, fu, max(x, 0), f"{year}-{m}") for cc, fu in kinds for m in ("02", "11")] if tk.get("customs") else [0]
+            duty = min(ds) if lowest else min(ds) + (max(ds) - min(ds)) * (0.75 if max(ds) - min(ds) <= 3000 else 0.25)
             x = (total - tk["add_usd"] - duty) / tk["mult"]
         return x
     hi = limit(min(max(ps) * (1 - f.get("min_discount_pct", MARKET.get("min_discount_pct", 10)) / 100), f.get("price_usd_max", 10 ** 9)))
-    lo = limit(min(ps) * (1 - (f.get("max_discount_pct") or 100) / 100))
+    lo = limit(min(ps) * (1 - (f.get("max_discount_pct") or 100) / 100), lowest=True)
     return (max(lo, 0), hi) if hi > 0 else None
 
 
@@ -1754,6 +1757,9 @@ def verdict(c, state, look):
     top = f.get("max_discount_pct")
     if top and d * 100 > top:  # Land Cruiser 300 за 8 700 $ — это задаток, обман или опечатка
         return "подозрительно низкая цена", f"подозрительно низкая цена: {c['price']} $ при рынке {mp} $"
+    over = f.get("max_over_market_pct")
+    if over is not None and d * 100 < -over:
+        return "намного дороже av.by", f"дороже av.by на {-d * 100:.0f}% (под ключ {c['price']} $, av.by {mp} $)"
     need = f.get("min_discount_pct", MARKET.get("min_discount_pct", 10))
     if require and d * 100 < need:
         return f"выгода меньше {need}%", f"выгода {round(d * 100)}% < {need}% (под ключ {c['price']} $, av.by {mp} $)"
